@@ -1,0 +1,295 @@
+"""State machine for the JARVIS assistant.
+
+States: SLEEPING, LISTENING, PROCESSING, SPEAKING, plus an ERROR flash
+that automatically returns to the previous state after about 500 ms.
+
+Publishes every state change to a thread-safe queue for the HUD.
+Registers a global hotkey that toggles SLEEPING <-> LISTENING from any
+state (including PROCESSING and SPEAKING).
+
+All state mutations are guarded by a reentrant lock so the hotkey
+callback (keyboard library thread) and the listening loop (background
+thread) cannot corrupt ``current`` or ``previous``.
+"""
+
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from enum import Enum, auto
+
+import keyboard
+
+
+class State(Enum):
+    SLEEPING = auto()
+    LISTENING = auto()
+    PROCESSING = auto()
+    SPEAKING = auto()
+    ERROR = auto()
+
+
+@dataclass
+class StateEvent:
+    """A state change event published to the HUD event queue."""
+
+    state: State
+    previous: State | None
+    message: str = ""
+
+
+class StateMachine:
+    """Tracks the current assistant state and publishes transitions.
+
+    Parameters
+    ----------
+    event_queue:
+        Optional thread-safe queue to publish :class:`StateEvent` objects.
+        An unbounded :class:`queue.Queue` is created when not supplied.
+    debounce_seconds:
+        Minimum seconds between hotkey toggles (default 0.3). Prevents a
+        double-press from sleeping and instantly waking Jarvis.
+    """
+
+    def __init__(
+        self,
+        event_queue: queue.Queue[StateEvent] | None = None,
+        debounce_seconds: float = 0.3,
+    ) -> None:
+        self.current: State = State.SLEEPING
+        self.previous: State | None = None
+        self.event_queue: queue.Queue[StateEvent] = event_queue or queue.Queue()
+        self._lock = threading.RLock()
+        self._hotkey: str | None = None
+        self._registered: bool = False
+        self._error_timer: threading.Timer | None = None
+        self._on_sleep: callable | None = None
+        self._on_listening: callable | None = None
+        self._last_toggle: float = 0.0
+        self._debounce = debounce_seconds
+        self._wake_id: int = 0
+
+    # ------------------------------------------------------------------
+    # State transitions
+    # ------------------------------------------------------------------
+
+    def transition(self, new_state: State, message: str = "") -> None:
+        """Move to a new state, remembering the previous one, and publish.
+
+        Cancels any pending ERROR auto-return timer.
+        If entering SLEEPING, fires the ``on_sleep`` callback.
+        If entering LISTENING, fires the ``on_listening`` callback and
+        increments the wake id.
+        """
+        sleep_cb = None
+        wake_cb = None
+        with self._lock:
+            self._cancel_error_timer_locked()
+            self.previous = self.current
+            self.current = new_state
+            if new_state == State.SLEEPING:
+                sleep_cb = self._on_sleep
+            if new_state == State.LISTENING:
+                self._wake_id += 1
+                wake_cb = self._on_listening
+            event = StateEvent(new_state, self.previous, message)
+            self._publish(event)
+        if sleep_cb is not None:
+            sleep_cb()
+        if wake_cb is not None:
+            wake_cb()
+
+    def get_state(self) -> State:
+        """Return the current state (thread-safe)."""
+        with self._lock:
+            return self.current
+
+    def get_wake_id(self) -> int:
+        """Return the current wake id (increments on each SLEEPING -> LISTENING).
+
+        The listening loop records this before capture and discards any
+        result produced after the id changed, preventing stale results
+        from a sleep/wake round-trip during a blocking capture.
+        """
+        with self._lock:
+            return self._wake_id
+
+    def transition_if(self, expected: State, new_state: State, message: str = "") -> bool:
+        """Atomically transition from ``expected`` to ``new_state`` if current matches.
+
+        Returns True if the transition happened, False otherwise. The
+        compare-and-set is atomic under the lock, so the hotkey cannot
+        change the state between the check and the set.
+        """
+        sleep_cb = None
+        wake_cb = None
+        with self._lock:
+            if self.current != expected:
+                return False
+            self._cancel_error_timer_locked()
+            self.previous = self.current
+            self.current = new_state
+            if new_state == State.SLEEPING:
+                sleep_cb = self._on_sleep
+            if new_state == State.LISTENING:
+                self._wake_id += 1
+                wake_cb = self._on_listening
+            event = StateEvent(new_state, self.previous, message)
+            self._publish(event)
+        if sleep_cb is not None:
+            sleep_cb()
+        if wake_cb is not None:
+            wake_cb()
+        return True
+
+    def error_flash(self, message: str = "Error") -> None:
+        """Flash the ERROR state, then return to the previous state after ~500 ms.
+
+        The ERROR state is published immediately. A timer automatically
+        calls :meth:`return_from_error` after half a second. Any new
+        transition cancels the pending timer.
+        """
+        with self._lock:
+            self._cancel_error_timer_locked()
+            self.previous = self.current
+            self.current = State.ERROR
+            event = StateEvent(State.ERROR, self.previous, message)
+            self._error_timer = threading.Timer(0.5, self.return_from_error)
+            self._error_timer.daemon = True
+            self._error_timer.start()
+        self._publish(event)
+
+    def return_from_error(self) -> None:
+        """Return to the state that was active before the error flash.
+
+        Safe to call from the auto-return timer thread. No-op if not
+        currently in ERROR.
+        """
+        with self._lock:
+            if self.current != State.ERROR:
+                return
+            self._cancel_error_timer_locked()
+            previous = self.previous or State.SLEEPING
+            self.previous = State.ERROR
+            self.current = previous
+            event = StateEvent(previous, State.ERROR, "Resumed after error")
+        self._publish(event)
+
+    def _cancel_error_timer_locked(self) -> None:
+        """Caller must hold ``_lock``."""
+        if self._error_timer is not None:
+            self._error_timer.cancel()
+            self._error_timer = None
+
+    # ------------------------------------------------------------------
+    # Hotkey (wake / sleep toggle)
+    # ------------------------------------------------------------------
+
+    def toggle_wake(self) -> None:
+        """Toggle between SLEEPING and LISTENING.
+
+        Intended as the callback for the global hotkey. Works from any
+        state, including PROCESSING and SPEAKING. Debounced at
+        ``_debounce_seconds`` to ignore double-presses.
+        """
+        now = time.monotonic()
+        if now - self._last_toggle < self._debounce:
+            return
+        self._last_toggle = now
+        sleep_cb = None
+        wake_cb = None
+        with self._lock:
+            if self.current == State.SLEEPING:
+                new_state = State.LISTENING
+                message = "Wake up"
+            else:
+                new_state = State.SLEEPING
+                message = "Sleep"
+            sleep_cb, wake_cb = self._do_transition_locked(new_state, message)
+        # Call callbacks outside the lock so they can't deadlock
+        # if they re-enter this state machine.
+        if sleep_cb is not None:
+            sleep_cb()
+        if wake_cb is not None:
+            wake_cb()
+
+    def _do_transition_locked(self, new_state: State, message: str) -> None:
+        """Caller must hold ``_lock``. Returns the sleep callback (if any)
+        to be invoked outside the lock by the caller."""
+        self._cancel_error_timer_locked()
+        self.previous = self.current
+        self.current = new_state
+        sleep_cb = None
+        wake_cb = None
+        if new_state == State.SLEEPING:
+            sleep_cb = self._on_sleep
+        if new_state == State.LISTENING:
+            self._wake_id += 1
+            wake_cb = self._on_listening
+        event = StateEvent(new_state, self.previous, message)
+        self._publish(event)
+        return sleep_cb, wake_cb
+
+    def register_hotkey(self, hotkey: str = "ctrl+alt+j") -> None:
+        """Register the global hotkey for wake/sleep toggle.
+
+        Pressing the hotkey toggles SLEEPING <-> LISTENING from any state.
+
+        Raises
+        ------
+        RuntimeError
+            If the hotkey cannot be registered. The most common cause on
+            Windows is a conflict with another application's hotkey; try
+            choosing a different hotkey in config.py.
+        """
+        if self._registered:
+            return
+        try:
+            keyboard.add_hotkey(hotkey, self.toggle_wake)
+            self._hotkey = hotkey
+            self._registered = True
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to register global hotkey '{hotkey}': {exc}. "
+                "The most common cause is a conflict with another "
+                "application's hotkey. Try choosing a different hotkey "
+                "in config.py."
+            ) from exc
+
+    def unregister_hotkey(self) -> None:
+        """Unregister the global hotkey and cancel any pending error timer."""
+        with self._lock:
+            self._cancel_error_timer_locked()
+        if self._registered and self._hotkey is not None:
+            try:
+                keyboard.remove_hotkey(self._hotkey)
+            except Exception:
+                pass
+            self._registered = False
+            self._hotkey = None
+
+    def set_on_sleep(self, callback) -> None:
+        """Set a callback fired whenever the state transitions to SLEEPING.
+
+        Intended for Step 12: cancel any in-flight speech, pending
+        confirmation, or timers when the user puts Jarvis to sleep.
+        """
+        with self._lock:
+            self._on_sleep = callback
+
+    def set_on_listening(self, callback) -> None:
+        """Set a callback fired whenever the state transitions to LISTENING.
+
+        The listening loop uses this to unblock its wake event when the
+        hotkey wakes Jarvis from SLEEPING.
+        """
+        with self._lock:
+            self._on_listening = callback
+
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
+    def _publish(self, event: StateEvent) -> None:
+        """Publish a state change to the event queue (non-blocking)."""
+        self.event_queue.put(event)

@@ -1,0 +1,14 @@
+SpeechRecognition
+PyAudio
+pyttsx3
+keyboard
+customtkinter
+keyring
+pyautogui
+pywinauto
+pycaw
+comtypes
+screen-brightness-control
+google-generativeai
+requests
+pytest
