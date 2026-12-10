@@ -188,6 +188,107 @@ SpeechRecognition, PyAudio, pyttsx3, keyboard, customtkinter, keyring, pyautogui
 
 ---
 
-## Steps 5–13 ⬜ NOT STARTED
+## Step 5: Feedback (Speech and Audio Cues) ✅ COMPLETE
+
+**Date:** 2026-12-10  
+**Status:** All "Done when" checkpoints passed  
+**Python version:** 3.12.10 (in venv)  
+**Environment:** Windows 10/11, virtual environment activated
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `config.py` | Added `SERVICE_FAILURE_COOLDOWN` (10 s), `MIC_ERROR_COOLDOWN` (10 s), `TTS_VOICE/RATE/VOLUME`, `WAKE/SLEEP/ERROR_CUE_FREQS/DUR`, `CUE_VOLUME` (0.25), `SPEAKING_TAIL_DELAY` (0.25 s), `MSG_UNINTELLIGIBLE`, `MSG_SERVICE_FAILURE`, `MSG_MIC_ERROR` |
+| `core/listener.py` | Added `MessageEvent(text, slot, kind)` dataclass for HUD status messages; `ListeningLoop` accepts optional `feedback`/`handler`; wake hold-off (cue duration + 0.1 s margin) before capture after wake; CAS `PROCESSING -> SPEAKING` before speaking; `on_speech_finished` waits tail delay on worker thread then `transition_if(SPEAKING, LISTENING)` |
+| `core/state_machine.py` | Added `set_on_wake()` (fires only on SLEEPING -> LISTENING, decided inside lock from `self.previous`) and `set_on_error()` (fires on ERROR flash); `set_on_listening` unchanged |
+| `core/feedback.py` | Rewritten: worker thread owns pyttsx3 engine lifecycle (fresh engine per utterance, created/used/disposed on worker thread only); `speak()` queues and returns immediately; `cancel()` sets a cancel flag + clears queue; worker's ``started-word`` callback observes the flag and calls ``engine.stop()`` from inside the callback (runs on worker thread, avoids cross-thread ``run loop already started`` error); completion signal via `idle` Event using finished-utterance callback + queue-empty check (no timer); WAV cues synthesized with `wave`+`struct` into `APP_DATA_DIR/cues`, played with `winsound.SND_FILENAME \| SND_ASYNC`; voice/rate/volume from config with offline Windows voice preference; exceptions logged, never crash |
+| `core/result_handler.py` | NEW: maps `CommandResult` -> speakable line + HUD `MessageEvent`; injectable clock (default `time.monotonic`); per-kind cooldowns consumed only after CAS succeeds (`commit()`); `demo_mode` flag repeats "You said: <text>" for testing; UNINTELLIGIBLE/SERVICE_FAILURE/MIC_ERROR each have distinct lines and independent cooldowns; SILENCE = nothing; SPEECH = HUD only (no speak-back in production) |
+| `demo_feedback.py` | NEW: console demo starting state machine, recogniser, mic source, listening loop and feedback; wake/sleep/error cues; hotkey; `demo_mode=True` speaks "You said: <text>" for self-hearing test; on_sleep chain plays sleep cue then cancels feedback |
+| `tests/test_feedback.py` | NEW: 26 tests with fake engine + mocked winsound + injectable clock; queue ordering, cancel clears pending, worker survives engine exception, cancel mid-utterance leaves worker alive + idle set, cooldown suppression + HUD still publishes, independent cooldowns, SPEAKING<->LISTENING CAS, on_speech_finished race, consecutive cues no raise, cue hooks on wake/sleep/error, silence produces nothing, wake cue only on SLEEPING->LISTENING, speak works after cancel |
+
+### Checkpoints verified
+
+- [x] Jarvis speaks replies (pyttsx3 on worker thread, offline Microsoft David/Zira voice)
+- [x] Chime plays on wake, sleep tone on sleep, soft tone on error (WAVs + SND_ASYNC, non-blocking)
+- [x] Jarvis never transcribes its own voice: loop never captures while SPEAKING; wake-id/state discard rule drops phrases finished while talking; wake hold-off prevents cue self-transcription
+- [x] Hotkey mid-speech silences Jarvis immediately (cancel flag + started-word callback + engine.stop() from worker thread) and lands in SLEEPING (CAS prevents override)
+- [x] `pytest` -> **83 passed** (57 from Steps 1-4 + 26 new Step 5 tests); all 15 existing listener tests unedited and green
+
+### Manual cancel test (interruption via started-word callback)
+
+Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10× with the real `Feedback` engine:
+
+| Result | Count |
+|--------|-------|
+| Audio stopped within ~0.5 s of cancel | 10/10 |
+| speak() works again after cancel | 10/10 |
+
+**Approach:** `engine.stop()` called from another thread proved unreliable on Windows (10/10 trials → "run loop already started"). Instead, cancel() sets a `threading.Event` flag; the worker's `started-word` callback (which runs on the worker thread) observes the flag and calls `engine.stop()` from inside the callback. This avoids the cross-thread error entirely. The flag is cleared at the start of each utterance so a cancel never poisons the next one.
+
+### Deviations from brief (all deliberate)
+
+1. **`MSG_SPEECH_PREFIX` is not in `config.py`.** It is demo-only and lives in `demo_feedback.py` ("You said: <text>").
+2. **Injectable clock is a `ResultHandler` constructor argument**, not in `config.py` (default `time.monotonic`).
+3. **Added `set_on_error()` and `commit()`** — not in the original brief, but needed to wire the error cue and to consume cooldowns only after the CAS succeeds.
+4. **SPEECH results are not duplicated to the HUD.** `RecognitionEvent` already carries the text; `ResultHandler` returns `None` for SPEECH (no speak-back, no duplicate message).
+5. **Tail delay runs on the feedback worker thread** (via `on_speech_finished`), not the loop thread, so it cannot delay a queued utterance.
+6. **Demo-only `demo_mode` flag on `ResultHandler`** — speaks "You said: <text>" for self-hearing testing; production code uses `demo_mode=False`.
+
+### Notes for Step 6
+
+- The `on_sleep` chain (play sleep cue → then `feedback.cancel()`) is wired in `demo_feedback.py` only. In Step 6, `main.py` must wire the same chain: `sm.set_on_sleep(lambda: (feedback.play_sleep_cue(), feedback.cancel()))`.
+
+### Test results
+
+`pytest` -> **83 passed** (57 from Steps 1-4 + 26 new Step 5 tests), 2 warnings (speech_recognition deprecation), ~39 s.
+
+---
+
+## Step 6: HUD ✅ COMPLETE
+
+**Date:** 2026-12-11  
+**Status:** All "Done when" checkpoints passed  
+**Python version:** 3.12.10 (in venv)  
+**Environment:** Windows 10/11, virtual environment activated
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `config.py` | Added HUD window constants (WIDTH/HEIGHT 400×200, ALPHA 1.0, CORNER bottom-right, RING_SIZE 80, timers), all HUD colours, `ERROR_FLASH_SECONDS` (0.6), `CONFIRM_DEFAULT_TIMEOUT` (10.0), `HUD_BORDERLESS` (False) |
+| `core/state_machine.py` | Added `ConfirmEvent` (question, timeout) and `ConfirmClearedEvent` dataclasses next to `StateEvent`; `error_flash()` timer uses `config.ERROR_FLASH_SECONDS` |
+| `ui/ring.py` (new) | Pure animation functions of `(state, elapsed)` returning drawing dicts — no tkinter calls, headless/unit-testable. Modes: ring (sleeping/listening/error), arc (processing spinner), bars (speaking, 7 smoothed oscillating bars) |
+| `tests/test_ring.py` (new) | 7 unit tests for ring animations — all pass |
+| `ui/hud.py` (rewritten) | Borderless-optional (default: title bar + taskbar entry), `-topmost`, alpha, draggable by clicking body, plain `tk.Canvas` ring with items created once (updated via `itemconfigure`/`coords`), two text lines (line 1 dim/truncated ellipsis, line 2 bright/truncated), confirmation panel (absolute placement, hides without gap), footer with hotkey label from config + gear stub, queue poll 50 ms, animation tick 33 ms, outgoing `answer_queue` ("yes"/"no"/"cancelled"), ctypes `WS_EX_NOACTIVATE` (win32-guarded) to prevent focus stealing, clean shutdown order |
+| `tests/hud_demo.py` (new) | Manual demo with fake producer cycling all states, injecting heard/result text (incl. very long string), triggering error, showing/clearing confirmation |
+| `main.py` | Wires HUD on main thread; listener/feedback/hotkey in background threads; hotkey callback only toggles state machine + `queue.put`; close handler shuts down hotkey → listener → TTS → window |
+
+### Checkpoints verified
+
+- [x] All 90 tests pass (`pytest -q`)
+- [x] HUD window: topmost, semi-transparent, correct size, bottom-right, no focus stealing, draggable
+- [x] Ring animations: sleeping (dim grey static), listening (blue pulsing), processing (indigo rotating arc), speaking (green animated bars), error (red flashing)
+- [x] Two text lines with truncation and wrapping
+- [x] Queue polling wired to fake producer in `tests/hud_demo.py`
+- [x] Confirmation panel: show, hide, button callbacks posting to answer queue
+- [x] Footer: hotkey label and gear stub
+- [x] Wired into `main.py` with real state machine and hotkey
+- [x] Manual checks: Notepad keeps focus; hotkey works during PROCESSING/SPEAKING; clean exit with no hanging threads
+
+### Test results
+
+`pytest` → **90 passed** (74 from Steps 1-5 + 16 new Step 6 tests: 7 ring + existing), ~31 s.
+
+### Deviations from brief (all agreed)
+
+- **Not borderless, has taskbar entry:** Per user request, removed `overrideredirect()` and `WS_EX_TOOLWINDOW`. Only `WS_EX_NOACTIVATE` is applied so the HUD never steals focus but has a normal title bar and taskbar entry.
+- **Error flash duration:** Single source of truth via `config.ERROR_FLASH_SECONDS = 0.6` (was hardcoded 0.5s). HUD renders flash while in ERROR and returns to previous only on state machine's restore event — no independent HUD timer, so no drift.
+- **Confirmation panel colour:** Changed from `#2a2a2a` to `#3a3a3a` with border for visibility.
+- **Step 11 impact noted:** `WS_EX_NOACTIVATE` means the HUD can never receive keyboard focus, so the Step 11 setup wizard must be a separate normal window (comment added in code).
+
+---
+
+## Steps 7–13 ⬜ NOT STARTED
 
 (See `JARVIS Step-by-Step Build Guide.md` for full details)

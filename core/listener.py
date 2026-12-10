@@ -56,6 +56,31 @@ class RecognitionEvent:
     error_detail: str = ""
     timestamp: float = field(default_factory=time.monotonic)
 
+@dataclass
+class MessageEvent:
+    """A HUD message event published to the shared event queue.
+
+    The queue carries :class:`StateEvent`, :class:`RecognitionEvent` and
+    :class:`MessageEvent`; consumers branch with ``isinstance``.
+
+    Parameters
+    ----------
+    text:
+        The message text to show.
+    slot:
+        Which HUD text line: ``"heard"`` (what was heard) or
+        ``"status"`` (a status/feedback message).
+    kind:
+        ``"info"`` or ``"error"``, used for colouring.
+    timestamp:
+        Monotonic clock reading when the event was created.
+    """
+
+    text: str = ""
+    slot: str = "status"
+    kind: str = "info"
+    timestamp: float = field(default_factory=time.monotonic)
+
 
 class Listener:
     """Captures a phrase from an input source and returns a CommandResult."""
@@ -223,6 +248,8 @@ class ListeningLoop:
         microphone_source: MicrophoneSource,
         event_queue: "queue.Queue",
         logger: Logger | None = None,
+        feedback=None,
+        handler=None,
     ) -> None:
         import queue
 
@@ -230,6 +257,8 @@ class ListeningLoop:
         self._mic = microphone_source
         self._queue = event_queue
         self._logger = logger
+        self._feedback = feedback
+        self._handler = handler
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -237,6 +266,11 @@ class ListeningLoop:
 
         # Unblock the wake event whenever the state machine enters LISTENING.
         state_machine.set_on_listening(self._wake.set)
+        # When the speech queue drains, wait the tail delay on the worker
+        # thread then return SPEAKING -> LISTENING (CAS; no-op if already
+        # SLEEPING due to a hotkey press mid-speech).
+        if self._feedback is not None:
+            self._feedback.on_speech_finished = self._on_speech_finished
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -274,6 +308,13 @@ class ListeningLoop:
             if state == State.SLEEPING:
                 self._wake.wait(timeout=0.1)
                 self._wake.clear()
+                # Hold off capture after wake so the wake cue isn't
+                # transcribed. Only applies when we were woken from SLEEPING.
+                if (
+                    self._sm.get_state() == State.LISTENING
+                    and self._feedback is not None
+                ):
+                    time.sleep(self._feedback.cue_duration() + 0.1)
                 continue
 
             # Only LISTENING drives the capture cycle.
@@ -301,31 +342,43 @@ class ListeningLoop:
             if self._sm.get_state() != State.PROCESSING:
                 continue
 
-            # Handle the result: MIC_ERROR backoff, publish-on-state-change,
-            # logging, then return to LISTENING.
-            self._handle_result(result)
+            # Handle the result: publishes the RecognitionEvent, returns the
+            # speakable line (subject to cooldown) or None.
+            line = self._handle_result(result)
+
+            if line is not None:
+                # Something to speak: CAS to SPEAKING, then speak. If the CAS
+                # fails (the user slept Jarvis mid-capture), do not speak at
+                # all.
+                if self._sm.transition_if(State.PROCESSING, State.SPEAKING):
+                    self._handler.commit(result.kind)
+                    self._feedback.speak(line)
+                # on_speech_finished (wired in __init__) handles the tail
+                # delay then returns SPEAKING -> LISTENING on the worker
+                # thread.
+            else:
+                # Nothing to speak: return to LISTENING straight away.
+                self._sm.transition_if(State.PROCESSING, State.LISTENING)
 
             # MIC_ERROR: back off 2 seconds so a dead mic doesn't hot-loop.
             if result.kind == ResultKind.MIC_ERROR:
                 time.sleep(2.0)
 
-            # Return PROCESSING -> LISTENING so the next phrase can be
-            # captured. If the hotkey already moved us to SLEEPING, this
-            # is a no-op.
-            self._sm.transition_if(State.PROCESSING, State.LISTENING)
-
-    def _handle_result(self, result: CommandResult) -> None:
+    def _handle_result(self, result: CommandResult):
         """Publish and log a recognition result.
 
         MIC_ERROR is published only on transition into the error state
         (publish-on-state-change) to avoid queue spam while the mic is
         dead. A successful result after MIC_ERROR clears the flag.
+
+        Returns the speakable line (subject to cooldown) or ``None`` if
+        nothing should be spoken.
         """
         if result.kind == ResultKind.MIC_ERROR:
             if not self._mic_error_reported:
                 self._mic_error_reported = True
                 self._publish_result(result)
-            return
+            return None
 
         # Mic recovered (or was never in error): clear the flag.
         if self._mic_error_reported:
@@ -347,6 +400,22 @@ class ListeningLoop:
                 )
             except Exception:
                 pass
+
+        # Let the result handler decide what to speak and what HUD message
+        # to publish.
+        if self._handler is not None:
+            return self._handler.handle(result)
+        return None
+
+    def _on_speech_finished(self) -> None:
+        """Wait the tail delay on the worker thread, then return to LISTENING.
+
+        Runs on the feedback worker thread (fired by on_speech_finished),
+        so it cannot delay a queued utterance. The CAS is a no-op if the
+        state became SLEEPING mid-speech.
+        """
+        time.sleep(config.SPEAKING_TAIL_DELAY)
+        self._sm.transition_if(State.SPEAKING, State.LISTENING)
 
     def _publish_result(self, result: CommandResult) -> None:
         """Publish a recognition result as a RecognitionEvent on the queue."""

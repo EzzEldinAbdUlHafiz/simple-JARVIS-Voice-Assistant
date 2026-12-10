@@ -20,6 +20,8 @@ from enum import Enum, auto
 
 import keyboard
 
+import config
+
 
 class State(Enum):
     SLEEPING = auto()
@@ -36,6 +38,29 @@ class StateEvent:
     state: State
     previous: State | None
     message: str = ""
+
+
+@dataclass
+class ConfirmEvent:
+    """A confirmation request published to the HUD event queue.
+
+    The HUD shows a Yes/No panel with ``question`` and ``timeout`` seconds
+    before auto-treating the answer as no. Step 8 posts these when a
+    confirm-tier tool needs the user's go/no-go.
+    """
+
+    question: str
+    timeout: float = config.CONFIRM_DEFAULT_TIMEOUT
+
+
+@dataclass
+class ConfirmClearedEvent:
+    """A confirmation cleared event published to the HUD event queue.
+
+    The HUD hides the Yes/No panel when it receives this. Posted when the
+    user answers, the timeout fires, the hotkey cancels it, or Jarvis goes
+    back to SLEEPING.
+    """
 
 
 class StateMachine:
@@ -65,6 +90,8 @@ class StateMachine:
         self._error_timer: threading.Timer | None = None
         self._on_sleep: callable | None = None
         self._on_listening: callable | None = None
+        self._on_wake: callable | None = None
+        self._on_error: callable | None = None
         self._last_toggle: float = 0.0
         self._debounce = debounce_seconds
         self._wake_id: int = 0
@@ -83,6 +110,7 @@ class StateMachine:
         """
         sleep_cb = None
         wake_cb = None
+        wake_cue_cb = None
         with self._lock:
             self._cancel_error_timer_locked()
             self.previous = self.current
@@ -92,12 +120,17 @@ class StateMachine:
             if new_state == State.LISTENING:
                 self._wake_id += 1
                 wake_cb = self._on_listening
+                # Wake cue only on SLEEPING -> LISTENING, decided inside the lock.
+                if self.previous == State.SLEEPING:
+                    wake_cue_cb = self._on_wake
             event = StateEvent(new_state, self.previous, message)
             self._publish(event)
         if sleep_cb is not None:
             sleep_cb()
         if wake_cb is not None:
             wake_cb()
+        if wake_cue_cb is not None:
+            wake_cue_cb()
 
     def get_state(self) -> State:
         """Return the current state (thread-safe)."""
@@ -123,6 +156,7 @@ class StateMachine:
         """
         sleep_cb = None
         wake_cb = None
+        wake_cue_cb = None
         with self._lock:
             if self.current != expected:
                 return False
@@ -134,12 +168,16 @@ class StateMachine:
             if new_state == State.LISTENING:
                 self._wake_id += 1
                 wake_cb = self._on_listening
+                if self.previous == State.SLEEPING:
+                    wake_cue_cb = self._on_wake
             event = StateEvent(new_state, self.previous, message)
             self._publish(event)
         if sleep_cb is not None:
             sleep_cb()
         if wake_cb is not None:
             wake_cb()
+        if wake_cue_cb is not None:
+            wake_cue_cb()
         return True
 
     def error_flash(self, message: str = "Error") -> None:
@@ -154,10 +192,12 @@ class StateMachine:
             self.previous = self.current
             self.current = State.ERROR
             event = StateEvent(State.ERROR, self.previous, message)
-            self._error_timer = threading.Timer(0.5, self.return_from_error)
+            self._error_timer = threading.Timer(config.ERROR_FLASH_SECONDS, self.return_from_error)
             self._error_timer.daemon = True
             self._error_timer.start()
         self._publish(event)
+        if self._on_error is not None:
+            self._on_error()
 
     def return_from_error(self) -> None:
         """Return to the state that was active before the error flash.
@@ -205,13 +245,15 @@ class StateMachine:
             else:
                 new_state = State.SLEEPING
                 message = "Sleep"
-            sleep_cb, wake_cb = self._do_transition_locked(new_state, message)
+            sleep_cb, wake_cb, wake_cue_cb = self._do_transition_locked(new_state, message)
         # Call callbacks outside the lock so they can't deadlock
         # if they re-enter this state machine.
         if sleep_cb is not None:
             sleep_cb()
         if wake_cb is not None:
             wake_cb()
+        if wake_cue_cb is not None:
+            wake_cue_cb()
 
     def _do_transition_locked(self, new_state: State, message: str) -> None:
         """Caller must hold ``_lock``. Returns the sleep callback (if any)
@@ -221,14 +263,17 @@ class StateMachine:
         self.current = new_state
         sleep_cb = None
         wake_cb = None
+        wake_cue_cb = None
         if new_state == State.SLEEPING:
             sleep_cb = self._on_sleep
         if new_state == State.LISTENING:
             self._wake_id += 1
             wake_cb = self._on_listening
+            if self.previous == State.SLEEPING:
+                wake_cue_cb = self._on_wake
         event = StateEvent(new_state, self.previous, message)
         self._publish(event)
-        return sleep_cb, wake_cb
+        return sleep_cb, wake_cb, wake_cue_cb
 
     def register_hotkey(self, hotkey: str = "ctrl+alt+j") -> None:
         """Register the global hotkey for wake/sleep toggle.
@@ -285,6 +330,26 @@ class StateMachine:
         """
         with self._lock:
             self._on_listening = callback
+
+    def set_on_wake(self, callback) -> None:
+        """Set a callback fired only on SLEEPING -> LISTENING.
+
+        The decision is made inside the lock from the old state, and the
+        hook is invoked after the lock is released so it can safely
+        re-enter the state machine. Intended for playing the wake cue
+        without chiming on every return to LISTENING.
+        """
+        with self._lock:
+            self._on_wake = callback
+
+    def set_on_error(self, callback) -> None:
+        """Set a callback fired whenever the state transitions to ERROR.
+
+        Intended for playing the error cue. Invoked after the lock is
+        released so it can safely re-enter the state machine.
+        """
+        with self._lock:
+            self._on_error = callback
 
     # ------------------------------------------------------------------
     # Internal

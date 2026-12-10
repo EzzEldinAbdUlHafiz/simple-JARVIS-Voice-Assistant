@@ -17,7 +17,7 @@ Then press ctrl+alt+j a few times. Press Ctrl+C to exit.
 import signal
 import time
 
-from core.listener import RecognitionEvent
+from core.listener import MessageEvent, RecognitionEvent
 from core.state_machine import State, StateEvent, StateMachine
 
 
@@ -36,6 +36,11 @@ def main() -> None:
                     f"[{time.strftime('%H:%M:%S')}] "
                     f"RECOGNITION: kind={event.kind.value} "
                     f"text={event.text!r} latency={event.latency_ms}ms"
+                )
+            elif isinstance(event, MessageEvent):
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] "
+                    f"MESSAGE [{event.slot}/{event.kind}]: {event.text}"
                 )
             elif isinstance(event, StateEvent):
                 print(

@@ -18,8 +18,29 @@ LLM_RETRIES = 1
 
 # --- Feedback / confirmation settings ---
 CONFIRMATION_TIMEOUT = 10.0    # seconds to wait for yes/no before treating as no
-UNCLEAR_COOLDOWN = 4.0         # seconds before repeating "I didn't catch that"
+UNCLEAR_COOLDOWN = 4.0         # seconds before repeating "I didn't catch that" (spoken only)
 
+# --- Cooldowns for spoken messages (seconds) ---
+SERVICE_FAILURE_COOLDOWN = 10.0   # "I can't reach the speech service."
+MIC_ERROR_COOLDOWN = 10.0         # "I can't access the microphone."
+# --- TTS settings ---
+TTS_VOICE = None                  # None -> pyttsx3 default (prefer offline Windows voice)
+TTS_RATE = 175                    # words per minute
+TTS_VOLUME = 1.0                  # 0.0 to 1.0
+# --- Audio cue settings (WAVs generated with wave + struct) ---
+WAKE_CUE_FREQS = (440.0, 660.0)   # rising two-tone chime
+WAKE_CUE_DUR = 0.15               # seconds per tone
+SLEEP_CUE_FREQS = (440.0, 293.0)  # falling tone
+SLEEP_CUE_DUR = 0.15              # seconds per tone
+ERROR_CUE_FREQS = (220.0,)        # soft low tone
+ERROR_CUE_DUR = 0.30              # seconds
+CUE_VOLUME = 0.25                 # amplitude 0.0 to 1.0
+# --- Speaking tail delay ---
+SPEAKING_TAIL_DELAY = 0.25        # seconds after speech ends before re-entering LISTENING
+# --- Spoken messages ---
+MSG_UNINTELLIGIBLE = "I didn't catch that."
+MSG_SERVICE_FAILURE = "I can't reach the speech service. Check your connection."
+MSG_MIC_ERROR = "I can't access the microphone."
 # --- Yes / No word lists (direction matching, not exact words) ---
 YES_WORDS = {"yes", "yeah", "yep", "okay", "sure", "go ahead", "do it", "please do"}
 NO_WORDS = {"no", "nope", "cancel", "stop", "don't", "never mind"}
@@ -57,3 +78,29 @@ LOG_PATH = APP_DATA_DIR / "commands.jsonl"
 # --- Recognition result clamping ---
 MIC_ENERGY_MIN = 50
 MIC_ENERGY_MAX = 10000
+
+# --- HUD window constants ---
+HUD_WIDTH = 400
+HUD_HEIGHT = 200
+HUD_ALPHA = 1.0
+HUD_CORNER = "bottom-right"   # "bottom-right" | "bottom-left" | "top-right" | "top-left"
+HUD_RING_SIZE = 80            # canvas size for the state ring (px)
+HUD_ANIM_INTERVAL_MS = 33     # ~30 fps animation tick
+HUD_QUEUE_POLL_MS = 50        # event queue poll interval
+HUD_BORDERLESS = False        # False = normal window with title bar + taskbar entry
+
+# --- HUD colours ---
+HUD_COLOR_SLEEPING = "#555555"      # dim grey
+HUD_COLOR_LISTENING = "#3b82f6"     # blue
+HUD_COLOR_PROCESSING = "#6366f1"    # indigo
+HUD_COLOR_SPEAKING = "#10b981"      # green
+HUD_COLOR_ERROR = "#ef4444"         # red
+HUD_COLOR_TEXT_DIM = "#9ca3af"      # dim line 1 (heard)
+HUD_COLOR_TEXT_BRIGHT = "#ffffff"   # bright line 2 (status)
+HUD_COLOR_FOOTER = "#6b7280"        # footer label
+
+# --- Error flash ---
+ERROR_FLASH_SECONDS = 0.6
+
+# --- Confirmation panel ---
+CONFIRM_DEFAULT_TIMEOUT = 10.0   # seconds before auto-treat as no
