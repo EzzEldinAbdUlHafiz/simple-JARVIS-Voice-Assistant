@@ -1,6 +1,6 @@
-# JARVIS Voice Assistant
+# simple JARVIS Voice Assistant
 
-A JARVIS-inspired personal voice assistant for Windows, written in Python
+A simple JARVIS-inspired personal voice assistant for Windows, written in Python
 for an HCI course project. Phase 1 is voice only.
 
 ## Prerequisites
