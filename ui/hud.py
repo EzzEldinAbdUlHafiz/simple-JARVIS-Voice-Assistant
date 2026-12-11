@@ -8,21 +8,15 @@ tkinter and customtkinter run on the main thread only. Background threads
 talk to the HUD only through the event queue (``queue.put``). The HUD
 exposes an outgoing answer queue (``answer_queue``) that Step 8 reads:
 clicking Yes/No puts ``"yes"``/``"no"`` on it, and a hotkey press while the
-confirmation panel is open puts ``"cancelled"`` on it. No consumer of the
-answer queue is built in this step.
+confirmation panel is open puts ``"cancelled"`` on it.
 
-Note on WS_EX_NOACTIVATE: this style prevents the HUD from ever taking
-keyboard focus, which is required so type_text (Step 10) types into the
-window the user is actually working in. It means the Step 11 setup wizard
-cannot be a text input field *inside* this window; the wizard must be a
-separate normal window, or this style must be temporarily removed while
-the wizard is open. (Not solved here.)
+The window is a normal resizable window: click the title bar to move it,
+drag the bottom-right corner to resize it, and all content expands to fill
+the available space.
 """
 
-import ctypes
 import logging
 import queue
-import sys
 import time
 import tkinter as tk
 from tkinter import messagebox
@@ -42,27 +36,24 @@ from ui.ring import animate
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Layout constants (px)
+# Layout constants
 # ---------------------------------------------------------------------------
 
 _WINDOW_PAD = 16
 _RING_SIZE = config.HUD_RING_SIZE
-_RING_X = (config.HUD_WIDTH - _RING_SIZE) // 2
-_RING_Y = 14
-_LINE1_Y = 100
-_LINE2_Y = 128
-_FOOTER_Y = config.HUD_HEIGHT - 24
 _MAX_LINE1_CHARS = 60   # chars after "Heard: "
 _MAX_LINE2_CHARS = 140  # ~two lines
-_CONFIRM_X = 40
-_CONFIRM_Y = 60
 _CONFIRM_W = 320
 _CONFIRM_H = 80
 _BAR_MAX_HEIGHT = 52
 
 
 class HUD:
-    """The always-on-top HUD window."""
+    """The always-on-top HUD window.
+
+    A normal resizable window. Content uses grid layout with weights so
+    everything expands when the user resizes the window.
+    """
 
     def __init__(self, event_queue) -> None:
         self.event_queue = event_queue
@@ -73,14 +64,13 @@ class HUD:
 
         self.root = ctk.CTk()
 
-        # Canvas items created once (needed by _build_ui).
+        # Canvas items created once (needed by _draw_ring).
         self._ring_oval = None
         self._ring_arc = None
         self._bar_items = []
 
         self._build_window()
         self._build_ui()
-        self._apply_noactivate_styles()
 
         # HUD state (main thread only).
         self._current_state = State.SLEEPING
@@ -111,11 +101,12 @@ class HUD:
     def _build_window(self) -> None:
         root = self.root
         root.title("JARVIS")
-        root.resizable(False, False)
+        # Normal resizable window — user can drag borders to resize.
+        root.resizable(True, True)
         if config.HUD_BORDERLESS:
-            root.overrideredirect(True)          # borderless
-        root.attributes("-topmost", True)     # always on top
-        root.attributes("-alpha", config.HUD_ALPHA)
+            root.overrideredirect(True)  # borderless
+        root.attributes("-topmost", True)  # always on top
+        root.attributes("-alpha", config.HUD_ALPHA)  # semi-transparent
         root.configure(fg_color="#1a1a1a")
 
         # Position: bottom-right of the primary screen.
@@ -128,42 +119,52 @@ class HUD:
             f"{config.HUD_WIDTH}x{config.HUD_HEIGHT}+{x}+{y}"
         )
 
+        # Grid weights so content expands when the window is resized.
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(0, weight=0)  # ring
+        root.grid_rowconfigure(1, weight=0)  # heard
+        root.grid_rowconfigure(2, weight=1)  # status (expands)
+        root.grid_rowconfigure(3, weight=0)  # footer
+
     def _build_ui(self) -> None:
         root = self.root
+        pad = _WINDOW_PAD
 
-        # State ring (plain tk.Canvas per the brief).
+        # ------------------------------------------------------------------ #
+        # Row 0: State ring (centered, fixed size).
+        # ------------------------------------------------------------------ #
+        ring_frame = tk.Frame(root, bg="#1a1a1a", highlightthickness=0)
+        ring_frame.grid(row=0, column=0, pady=(14, 0), sticky="n")
+
         self._ring_canvas = tk.Canvas(
-            root,
+            ring_frame,
             width=_RING_SIZE,
             height=_RING_SIZE,
             highlightthickness=0,
             bg="#1a1a1a",
         )
-        self._ring_canvas.place(x=_RING_X, y=_RING_Y)
-        self._ring_canvas.bind("<Button-1>", self._start_drag)
-        self._ring_canvas.bind("<B1-Motion>", self._do_drag)
+        self._ring_canvas.pack()
 
         cx = _RING_SIZE / 2
 
-        # Ring outline (sleeping / listening / error). Created once.
+        # Ring outline (sleeping / listening / error).
         self._ring_oval = self._ring_canvas.create_oval(
             cx - 30, cx - 30, cx + 30, cx + 30,
             outline=config.HUD_COLOR_SLEEPING,
             width=6,
         )
 
-        # Rotating arc (processing). Created once, hidden until needed.
+        # Rotating arc (processing). Hidden until needed.
         self._ring_arc = self._ring_canvas.create_arc(
             cx - 30, cx - 30, cx + 30, cx + 30,
-            start=0,
-            extent=0,
+            start=0, extent=0,
             outline=config.HUD_COLOR_PROCESSING,
             width=6,
             style="arc",
         )
         self._ring_canvas.itemconfigure(self._ring_arc, state="hidden")
 
-        # Speaking bars. Created once, hidden until needed.
+        # Speaking bars. Hidden until needed.
         bar_w = 6
         gap = 4
         total = 7 * bar_w + 6 * gap
@@ -174,24 +175,26 @@ class HUD:
             x1 = x0 + bar_w
             item = self._ring_canvas.create_rectangle(
                 x0, base_y, x1, base_y,
-                outline="",
-                fill=config.HUD_COLOR_SPEAKING,
+                outline="", fill=config.HUD_COLOR_SPEAKING,
             )
             self._ring_canvas.itemconfigure(item, state="hidden")
             self._bar_items.append((item, x0, x1))
 
-        # Line 1: "Heard: …" — dim, single line, truncated with ellipsis.
+        # ------------------------------------------------------------------ #
+        # Row 1: Heard line (dim).
+        # ------------------------------------------------------------------ #
         self._lbl_heard = ctk.CTkLabel(
             root,
             text="Heard: ",
             text_color=config.HUD_COLOR_TEXT_DIM,
             anchor="w",
             fg_color="transparent",
-            width=config.HUD_WIDTH - 2 * _WINDOW_PAD,
         )
-        self._lbl_heard.place(x=_WINDOW_PAD, y=_LINE1_Y)
+        self._lbl_heard.grid(row=1, column=0, padx=pad, pady=(10, 0), sticky="ew")
 
-        # Line 2: action/result — brighter, wraps to at most two lines.
+        # ------------------------------------------------------------------ #
+        # Row 2: Status line (bright, expands).
+        # ------------------------------------------------------------------ #
         self._lbl_status = ctk.CTkLabel(
             root,
             text="",
@@ -199,21 +202,24 @@ class HUD:
             anchor="w",
             fg_color="transparent",
             justify="left",
-            width=config.HUD_WIDTH - 2 * _WINDOW_PAD,
         )
-        self._lbl_status.place(x=_WINDOW_PAD, y=_LINE2_Y)
+        self._lbl_status.grid(row=2, column=0, padx=pad, pady=(2, 10), sticky="ew")
 
-        # Confirmation panel (hidden by default). Placed absolutely so
-        # hiding it leaves no gap and does not resize the window.
+        # ------------------------------------------------------------------ #
+        # Confirmation panel (hidden by default). Overlays content via place().
+        # Internal widgets use grid with sticky="nsew" so they expand when
+        # the panel is resized.
+        # ------------------------------------------------------------------ #
         self._confirm_panel = ctk.CTkFrame(
             root,
-            fg_color="#3a3a3a",      # clearly distinct from root #1a1a1a
+            fg_color="#3a3a3a",
             corner_radius=8,
-            width=_CONFIRM_W,
-            height=_CONFIRM_H,
             border_width=2,
             border_color="#555555",
         )
+        self._confirm_panel.grid_columnconfigure(0, weight=1)
+        self._confirm_panel.grid_rowconfigure(0, weight=1)
+
         self._confirm_question = ctk.CTkLabel(
             self._confirm_panel,
             text="",
@@ -221,9 +227,12 @@ class HUD:
             anchor="w",
             fg_color="transparent",
         )
-        self._confirm_question.pack(padx=10, pady=(10, 2), fill="x")
+        self._confirm_question.grid(row=0, column=0, padx=10, pady=(10, 2), sticky="nsew")
+
         btns = ctk.CTkFrame(self._confirm_panel, fg_color="transparent")
-        btns.pack(pady=(0, 8))
+        btns.grid(row=1, column=0, padx=10, pady=(0, 8), sticky="ew")
+        btns.grid_columnconfigure(0, weight=1)
+
         self._btn_yes = ctk.CTkButton(
             btns, text="Yes", width=60, command=self._on_confirm_yes
         )
@@ -232,75 +241,29 @@ class HUD:
             btns, text="No", width=60, command=self._on_confirm_no
         )
         self._btn_no.pack(side="left", padx=5)
-        self._confirm_panel.place_forget()
 
-        # Footer: hotkey label + settings gear.
+        self._confirm_panel.grid_forget()
+
+        # ------------------------------------------------------------------ #
+        # Row 3: Footer (hotkey + gear).
+        # ------------------------------------------------------------------ #
+        footer_frame = tk.Frame(root, bg="#1a1a1a", highlightthickness=0)
+        footer_frame.grid(row=3, column=0, padx=pad, pady=(0, 14), sticky="ew")
+        footer_frame.grid_columnconfigure(0, weight=1)
+
         self._lbl_footer = ctk.CTkLabel(
-            root,
+            footer_frame,
             text=f"Hotkey: {config.DEFAULT_HOTKEY}",
             text_color=config.HUD_COLOR_FOOTER,
             anchor="w",
             fg_color="transparent",
         )
-        self._lbl_footer.place(x=_WINDOW_PAD, y=_FOOTER_Y)
+        self._lbl_footer.grid(row=0, column=0, sticky="w")
 
         self._btn_gear = ctk.CTkButton(
-            root,
-            text="⚙",
-            width=24,
-            command=self._on_gear,
+            footer_frame, text="⚙", width=24, command=self._on_gear,
         )
-        self._btn_gear.place(
-            x=config.HUD_WIDTH - _WINDOW_PAD - 24,
-            y=_FOOTER_Y - 2,
-        )
-
-        # Make the whole body draggable (buttons/gear excluded so their
-        # clicks still work). Bound to root + canvas + text labels so
-        # clicking anywhere on the body moves the window.
-        self._drag_targets = []
-        self._register_drag(root)
-        self._register_drag(self._ring_canvas)
-        self._register_drag(self._lbl_heard)
-        self._register_drag(self._lbl_status)
-        self._register_drag(self._lbl_footer)
-        self._register_drag(self._confirm_panel)
-        self._register_drag(self._confirm_question)
-
-    def _apply_noactivate_styles(self) -> None:
-        """Apply WS_EX_NOACTIVATE so the HUD never steals focus.
-        (No WS_EX_TOOLWINDOW -> the window has a normal taskbar entry.)
-        Guarded to win32."""
-        if sys.platform != "win32":
-            return
-        try:
-            self.root.update_idletasks()
-            hwnd = self.root.winfo_id()
-            hwnd = ctypes.windll.user32.GetAncestor(hwnd, 3)  # GA_ROOT
-            if not hwnd:
-                return
-            ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
-            ex_style |= 0x08000000  # NOACTIVATE only (no TOOLWINDOW -> taskbar entry)
-            ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style)
-        except Exception as exc:
-            log.warning("Could not set no-activate/toolwindow styles: %s", exc)
-
-    # ------------------------------------------------------------------ #
-    # Dragging (click anywhere on body)
-    # ------------------------------------------------------------------ #
-    def _register_drag(self, widget) -> None:
-        widget.bind("<Button-1>", self._start_drag)
-        widget.bind("<B1-Motion>", self._do_drag)
-        self._drag_targets.append(widget)
-
-    def _start_drag(self, event):
-        self._drag_x = event.x
-        self._drag_y = event.y
-
-    def _do_drag(self, event):
-        x = self.root.winfo_x() + (event.x - self._drag_x)
-        y = self.root.winfo_y() + (event.y - self._drag_y)
-        self.root.geometry(f"+{x}+{y}")
+        self._btn_gear.grid(row=0, column=1, sticky="e")
 
     # ------------------------------------------------------------------ #
     # Ring drawing
@@ -339,7 +302,6 @@ class HUD:
                     h = heights[i] * _BAR_MAX_HEIGHT
                     self._ring_canvas.itemconfigure(item, state="normal")
                     self._ring_canvas.coords(item, x0, base_y - h, x1, base_y)
-                # else stays hidden
         else:  # "ring" (sleeping / listening / error)
             r = params.get("radius", 30)
             self._ring_canvas.itemconfigure(
@@ -377,8 +339,12 @@ class HUD:
     # ------------------------------------------------------------------ #
     def _show_confirmation(self, question: str, timeout: float) -> None:
         self._confirm_question.configure(text=question)
+        # Auto-size panel to fit the question text so nothing is cut off.
+        estimated_w = min(max(320, len(question) * 8 + 40), 800)
+        estimated_h = min(max(80, len(question) // 40 * 30 + 80), 300)
+        self._confirm_panel.configure(width=estimated_w, height=estimated_h)
         self._confirm_panel.place(
-            x=_CONFIRM_X, y=_CONFIRM_Y,
+            x=_WINDOW_PAD, y=60,
         )
         self._confirm_visible = True
         print(f"[HUD] Confirm panel shown: {question!r} (timeout={timeout}s)")
@@ -497,7 +463,10 @@ class HUD:
         self._previous_state = self._current_state
         self._current_state = event.state
         self._state_enter_time = time.monotonic()
-        print(f"[HUD] State: {self._previous_state.name} -> {event.state.name} ({event.message})", flush=True)
+        print(
+            f"[HUD] State: {self._previous_state.name} -> {event.state.name} ({event.message})",
+            flush=True,
+        )
 
         # Entering SLEEPING from any state hides the confirmation panel
         # and marks it cancelled.

@@ -1,0 +1,265 @@
+"""Unit tests for Step 8 confirmation and executor (pure logic, no network)."""
+
+import queue
+
+from core.tools.confirm import ConfirmationWait, match_answer
+from core.tools.executor import Executor
+from core.llm.base import Plan
+from core.tools.registry import Registry, Tool
+
+
+# ---------------------------------------------------------------------------
+# Yes / No matcher
+# ---------------------------------------------------------------------------
+
+def test_match_yes_words():
+    """Every yes word maps to 'yes'."""
+    for word in ("yes", "yeah", "yep", "okay", "sure", "go ahead", "do it", "please do"):
+        assert match_answer(word) == "yes", f"expected yes for {word!r}"
+
+
+def test_match_no_words():
+    """Every no word maps to 'no'."""
+    for word in ("no", "nope", "cancel", "stop", "don't", "never mind"):
+        assert match_answer(word) == "no", f"expected no for {word!r}"
+
+
+def test_match_phrase_containing_yes():
+    """Substring matching: a phrase containing a yes word matches yes."""
+    assert match_answer("yeah, go ahead and do it") == "yes"
+
+
+def test_match_phrase_containing_no():
+    """Substring matching: a phrase containing a no word matches no."""
+    assert match_answer("no, never mind") == "no"
+
+
+def test_match_yes_takes_priority_over_no():
+    """If both yes and no words appear, yes wins."""
+    assert match_answer("yes no maybe") == "yes"
+
+
+def test_match_unclear():
+    """Unclear text returns None."""
+    assert match_answer("maybe") is None
+    assert match_answer("") is None
+    assert match_answer(None) is None
+
+
+# ---------------------------------------------------------------------------
+# ConfirmationWait
+# ---------------------------------------------------------------------------
+
+def test_confirmation_wait_button_yes():
+    """A 'yes' on the answer queue is returned immediately."""
+    q = queue.Queue()
+    q.put("yes")
+    waiter = ConfirmationWait(answer_queue=q, timeout=10.0)
+    assert waiter.wait() == "yes"
+
+
+def test_confirmation_wait_button_no():
+    """A 'no' on the answer queue is returned immediately."""
+    q = queue.Queue()
+    q.put("no")
+    waiter = ConfirmationWait(answer_queue=q, timeout=10.0)
+    assert waiter.wait() == "no"
+
+
+def test_confirmation_wait_cancelled_is_no():
+    """'cancelled' on the answer queue is treated as no."""
+    q = queue.Queue()
+    q.put("cancelled")
+    waiter = ConfirmationWait(answer_queue=q, timeout=10.0)
+    assert waiter.wait() == "no"
+
+
+def test_confirmation_wait_voice_answer():
+    """A supplied voice text is matched before polling the queue."""
+    q = queue.Queue()  # empty; voice answer should win
+    waiter = ConfirmationWait(
+        answer_queue=q, match_answer=match_answer, timeout=10.0
+    )
+    assert waiter.wait(voice_text="yeah") == "yes"
+    assert waiter.wait(voice_text="nope") == "no"
+    assert waiter.wait(voice_text="maybe") == "timeout"
+
+
+def test_confirmation_wait_timeout_is_no():
+    """An empty queue with no voice text times out as 'no'."""
+    q = queue.Queue()
+    waiter = ConfirmationWait(answer_queue=q, match_answer=match_answer, timeout=0.1)
+    assert waiter.wait() == "timeout"
+
+
+# ---------------------------------------------------------------------------
+# Executor
+# ---------------------------------------------------------------------------
+
+def _make_registry() -> Registry:
+    """Registry with stub handlers matching the risk table tools."""
+    registry = Registry()
+    registry.register(
+        Tool(
+            name="open_app",
+            schema={"properties": {"name": {"type": "str"}}, "required": ["name"]},
+            description="Open an app",
+            handler=lambda args: f"Opened {args['name']}",
+        )
+    )
+    registry.register(
+        Tool(
+            name="close_app",
+            schema={"properties": {"name": {"type": "str"}}, "required": ["name"]},
+            description="Close an app",
+            handler=lambda args: f"Closed {args['name']}",
+        )
+    )
+    registry.register(
+        Tool(
+            name="set_volume",
+            schema={"properties": {"percentage": {"type": "int"}}, "required": ["percentage"]},
+            description="Set volume",
+            handler=lambda args: f"Volume {args['percentage']}%",
+        )
+    )
+    registry.register(
+        Tool(
+            name="get_time_date",
+            schema={"properties": {}, "required": []},
+            description="Time and date",
+            handler=lambda args: "12:00",
+        )
+    )
+    return registry
+
+
+def _make_executor(registry, answer_queue=None):
+    """Executor with stubbed feedback and publish."""
+    feedback = type("F", (), {"speak": lambda self, text: None})()
+    published = []
+
+    def publish(event):
+        published.append(event)
+
+    return Executor(
+        registry=registry,
+        feedback=feedback,
+        publish=publish,
+        answer_queue=answer_queue,
+    ), published
+
+
+def test_executor_safe_tool_proceeds():
+    """A safe tool returns 'proceed' from authorize()."""
+    registry = _make_registry()
+    executor, _ = _make_executor(registry)
+    steps = [{"tool": "open_app", "arguments": {"name": "chrome"}}]
+    assert executor.authorize(steps) == "proceed"
+
+
+def test_executor_blocked_tool_refused():
+    """An unknown (blocked) tool returns a refusal message."""
+    registry = _make_registry()
+    executor, _ = _make_executor(registry)
+    steps = [{"tool": "delete_file", "arguments": {}}]
+    assert executor.authorize(steps) == Executor.REFUSE_BLOCKED
+
+
+def test_executor_confirm_tool_button_yes():
+    """A confirm tool proceeds when the answer queue yields 'yes'."""
+    registry = _make_registry()
+    q = queue.Queue()
+    q.put("yes")
+    executor, _ = _make_executor(registry, answer_queue=q)
+    steps = [{"tool": "close_app", "arguments": {"name": "notepad"}}]
+    assert executor.authorize(steps) == "proceed"
+
+
+def test_executor_confirm_tool_button_no():
+    """A confirm tool is refused when the answer queue yields 'no'."""
+    registry = _make_registry()
+    q = queue.Queue()
+    q.put("no")
+    executor, _ = _make_executor(registry, answer_queue=q)
+    steps = [{"tool": "close_app", "arguments": {"name": "notepad"}}]
+    assert executor.authorize(steps) == Executor.REFUSE_CANCELLED
+
+
+def test_executor_confirm_tool_timeout_is_no():
+    """A confirm tool times out and is refused."""
+    registry = _make_registry()
+    q = queue.Queue()  # empty
+    executor, _ = _make_executor(registry, answer_queue=q)
+    steps = [{"tool": "close_app", "arguments": {"name": "notepad"}}]
+    result = executor.authorize(steps)
+    assert result == Executor.REFUSE_CANCELLED
+
+
+def test_executor_plan_over_max_steps_forces_confirm():
+    """A plan with more than MAX_SAFE_STEPS steps is force-confirmed."""
+    registry = _make_registry()
+    q = queue.Queue()
+    q.put("yes")
+    executor, _ = _make_executor(registry, answer_queue=q)
+    # 4 safe steps, but over MAX_SAFE_STEPS (3) → confirm required
+    steps = [
+        {"tool": "open_app", "arguments": {"name": "chrome"}},
+        {"tool": "web_search", "arguments": {"query": "x"}},
+        {"tool": "set_volume", "arguments": {"percentage": 50}},
+        {"tool": "get_time_date", "arguments": {}},
+    ]
+    assert executor.authorize(steps) == "proceed"
+
+
+def test_executor_plan_over_max_steps_timeout_refused():
+    """Force-confirmed plan times out → refused."""
+    registry = _make_registry()
+    q = queue.Queue()  # empty
+    executor, _ = _make_executor(registry, answer_queue=q)
+    steps = [
+        {"tool": "open_app", "arguments": {"name": "chrome"}},
+        {"tool": "set_volume", "arguments": {"percentage": 50}},
+        {"tool": "get_time_date", "arguments": {}},
+        {"tool": "web_search", "arguments": {"query": "x"}},
+    ]
+    result = executor.authorize(steps)
+    assert result == Executor.REFUSE_CANCELLED
+
+
+def test_executor_execute_steps_safe():
+    """execute_steps runs a safe tool's handler and returns the result."""
+    registry = _make_registry()
+    executor, _ = _make_executor(registry)
+    steps = [{"tool": "set_volume", "arguments": {"percentage": 30}}]
+    results = executor.execute_steps(steps)
+    assert results == ["Volume 30%"]
+
+
+def test_executor_execute_steps_unknown_tool():
+    """execute_steps refuses an unknown tool."""
+    registry = _make_registry()
+    executor, _ = _make_executor(registry)
+    steps = [{"tool": "delete_everything", "arguments": {}}]
+    results = executor.execute_steps(steps)
+    assert results == ["Refused: unknown tool delete_everything."]
+
+
+def test_executor_execute_steps_stops_on_error():
+    """execute_steps stops on the first failing step."""
+    registry = _make_registry()
+    executor, _ = _make_executor(registry)
+    steps = [
+        {"tool": "set_volume", "arguments": {"percentage": 30}},
+        {"tool": "delete_everything", "arguments": {}},
+        {"tool": "get_time_date", "arguments": {}},
+    ]
+    results = executor.execute_steps(steps)
+    assert results == ["Volume 30%", "Refused: unknown tool delete_everything."]
+
+
+def test_executor_empty_steps():
+    """Empty steps proceed (just speak the LLM's reply, no action)."""
+    registry = _make_registry()
+    executor, _ = _make_executor(registry)
+    assert executor.authorize([]) == "proceed"

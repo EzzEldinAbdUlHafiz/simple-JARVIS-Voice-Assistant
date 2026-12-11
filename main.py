@@ -1,7 +1,7 @@
 """JARVIS Voice Assistant — entry point.
 
 Wires together the state machine, listener, recogniser, feedback engine,
-logger and HUD.
+logger, LLM layer, and HUD.
 
 Threading model (per the build guide ground rules):
 
@@ -16,12 +16,14 @@ Startup order:
 
 1. Create the HUD first so any startup error can surface on it.
 2. Build the state machine, listener, recogniser, feedback and logger.
-3. Wire callbacks (sleep/wake/error cues).
-4. Register the global hotkey (the ``keyboard`` library invokes
+3. Build the tool registry and LLM provider; wire the LLM processor into
+   the listening loop.
+4. Wire callbacks (sleep/wake/error cues).
+5. Register the global hotkey (the ``keyboard`` library invokes
    ``toggle_wake`` on its own thread; it only toggles the state machine
    and puts events on the queue).
-5. Start the background services.
-6. Show the HUD and run ``mainloop()`` on the main thread.
+6. Start the background services.
+7. Show the HUD and run ``mainloop()`` on the main thread.
 
 Shutdown (window close): set the shutdown flag, unregister the hotkey,
 stop the listener and TTS threads, then destroy the window.
@@ -39,9 +41,144 @@ from core.recognizer import GoogleRecognizer
 from core.result_handler import ResultHandler
 from core.state_machine import StateMachine
 from core.feedback import Feedback
+from core.llm import GeminiProvider, NIMProvider, LLMProcessor
+from core.tools.executor import Executor
+from core.tools.registry import Registry, Tool
 from ui.hud import HUD
 
 import config
+
+
+def _build_registry() -> Registry:
+    """Build the tool registry with all tools from the fixed risk table.
+
+    Handlers are stubs for Step 7; real implementations are added in
+    Steps 8–10. The registry exists so the LLM can validate plans against
+    known tools and their typed argument schemas.
+    """
+    registry = Registry()
+
+    # Tool schemas (argument name -> JSON type). Required fields listed
+    # per tool. These are refined in Steps 8–10 when handlers are built.
+    schemas = {
+        "open_app": {
+            "properties": {"name": {"type": "str"}},
+            "required": ["name"],
+        },
+        "close_app": {
+            "properties": {"name": {"type": "str"}},
+            "required": ["name"],
+        },
+        "set_volume": {
+            "properties": {"percentage": {"type": "int"}},
+            "required": ["percentage"],
+        },
+        "adjust_volume": {
+            "properties": {"delta": {"type": "int"}},
+            "required": ["delta"],
+        },
+        "set_brightness": {
+            "properties": {"percentage": {"type": "int"}},
+            "required": ["percentage"],
+        },
+        "web_search": {
+            "properties": {"query": {"type": "str"}},
+            "required": ["query"],
+        },
+        "set_timer": {
+            "properties": {"minutes": {"type": "int"}},
+            "required": ["minutes"],
+        },
+        "set_reminder": {
+            "properties": {
+                "minutes": {"type": "int"},
+                "message": {"type": "str"},
+            },
+            "required": ["minutes", "message"],
+        },
+        "get_time_date": {
+            "properties": {},
+            "required": [],
+        },
+        "answer": {
+            "properties": {"question": {"type": "str"}},
+            "required": ["question"],
+        },
+        "voice_note": {
+            "properties": {"content": {"type": "str"}},
+            "required": ["content"],
+        },
+        "media_control": {
+            "properties": {"action": {"type": "str"}},
+            "required": ["action"],
+        },
+        "type_text": {
+            "properties": {"text": {"type": "str"}},
+            "required": ["text"],
+        },
+    }
+
+    def _stub_handler(tool_name: str):
+        def handler(arguments: dict) -> str:
+            """Stub tool handler — replaced in Steps 8–10."""
+            return f"Stub: {tool_name} with {arguments}"
+
+        return handler
+
+    for name, tier in config.RISK_TABLE.items():
+        schema = schemas.get(name, {"properties": {}, "required": []})
+        description = f"{name.replace('_', ' ')} tool"
+        registry.register(
+            Tool(
+                name=name,
+                schema=schema,
+                description=description,
+                handler=_stub_handler(name),
+            )
+        )
+
+    return registry
+
+
+def _build_llm_provider(registry: Registry):
+    """Build the LLM provider selected by config.LLM_PROVIDER."""
+    provider_name = getattr(config, "LLM_PROVIDER", "gemini")
+    if provider_name == "nim":
+        return NIMProvider(registry=registry)
+    return GeminiProvider(registry=registry)
+
+
+class _LlmWithExecutor:
+    """Wraps LLMProcessor to add Step 8 risk authorization + execution.
+
+    After the LLM returns a valid plan, the executor checks the risk
+    tier: safe runs directly, confirm asks the user (voice or HUD
+    buttons, 10s timeout), blocked is refused. The LLM's own ``speech``
+    line is spoken for safe/confirmed plans; refusal messages are spoken
+    for blocked/cancelled plans.
+    """
+
+    def __init__(self, processor: LLMProcessor, executor: Executor) -> None:
+        self._processor = processor
+        self._executor = executor
+
+    def process(self, text: str) -> str | None:
+        """Interpret text via the LLM, then authorize + execute the plan."""
+        line = self._processor.process(text)
+        if line is None:
+            return None
+
+        plan = self._processor.last_plan
+        if plan is None:
+            return line
+
+        decision = self._executor.authorize(plan.steps)
+        if decision == "proceed":
+            # Run the tools; the LLM's speech line is what the user hears.
+            self._executor.execute_steps(plan.steps)
+            return line
+        # Refusal (blocked or cancelled): speak the refusal message.
+        return decision
 
 
 def main() -> None:
@@ -61,11 +198,34 @@ def main() -> None:
     # 2. State machine.
     sm = StateMachine(event_queue=event_queue, debounce_seconds=0.3)
 
-    # 3. Services.
+    # 3. Tool registry + LLM layer.
+    registry = _build_registry()
+    provider = _build_llm_provider(registry)
+
+    # 4. Services.
     logger = Logger(log_path=config.LOG_PATH)
     recognizer = GoogleRecognizer()
     mic = MicrophoneSource(recognizer)
     feedback = Feedback(logger=logger)
+
+    # LLM processor: interprets recognised speech, validates plans, and
+    # returns the line to speak. Publishes HUD messages on the event queue.
+    llm_processor = LLMProcessor(
+        provider=provider,
+        registry=registry,
+        logger=logger,
+        publish=lambda event: event_queue.put(event),
+    )
+
+    # Step 8: tool executor with risk-tier gating and confirmation.
+    # Wraps the LLM processor so plans are authorized before execution.
+    executor = Executor(
+        registry=registry,
+        feedback=feedback,
+        publish=lambda event: event_queue.put(event),
+        answer_queue=hud.answer_queue,
+    )
+    llm_processor = _LlmWithExecutor(llm_processor, executor)
 
     # Result handler maps recognition results -> HUD status messages.
     def publish(message) -> None:
@@ -73,17 +233,24 @@ def main() -> None:
 
     handler = ResultHandler(publish=publish)
 
-    # 4. Listening loop (background thread).
+    # 5. Listening loop (background thread), with the LLM processor so
+    #    recognised speech is interpreted and spoken back.
     loop = ListeningLoop(
-        sm, mic, event_queue, logger=logger, feedback=feedback, handler=handler
+        sm,
+        mic,
+        event_queue,
+        logger=logger,
+        feedback=feedback,
+        handler=handler,
+        llm_processor=llm_processor,
     )
 
-    # 5. Audio-cue callbacks wired to state-machine transitions.
+    # 6. Audio-cue callbacks wired to state-machine transitions.
     sm.set_on_sleep(lambda: (feedback.play_sleep_cue(), feedback.cancel()))
     sm.set_on_wake(feedback.play_wake_cue)
     sm.set_on_error(feedback.play_error_cue)
 
-    # 6. HUD close handler — shutdown order.
+    # 7. HUD close handler — shutdown order.
     def on_close() -> None:
         sm.unregister_hotkey()
         loop.stop(timeout=5.0)
@@ -91,16 +258,16 @@ def main() -> None:
 
     hud.on_close = on_close
 
-    # 7. Register the global hotkey. The keyboard library invokes
+    # 8. Register the global hotkey. The keyboard library invokes
     #    sm.toggle_wake on its own thread; it only toggles the state
     #    machine and publishes events to the queue (thread-safe).
     sm.register_hotkey(config.DEFAULT_HOTKEY)
 
-    # 8. Start background services. The feedback worker starts in its
+    # 9. Start background services. The feedback worker starts in its
     #    constructor; the listening loop thread starts here.
     loop.start()
 
-    # 9. Show the HUD and run the tkinter main loop on the main thread.
+    # 10. Show the HUD and run the tkinter main loop on the main thread.
     hud.show()
     hud.run()
 

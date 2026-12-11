@@ -250,6 +250,7 @@ class ListeningLoop:
         logger: Logger | None = None,
         feedback=None,
         handler=None,
+        llm_processor=None,
     ) -> None:
         import queue
 
@@ -259,6 +260,7 @@ class ListeningLoop:
         self._logger = logger
         self._feedback = feedback
         self._handler = handler
+        self._llm_processor = llm_processor
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -386,6 +388,14 @@ class ListeningLoop:
 
         # Publish the recognition result on the shared queue.
         self._publish_result(result)
+
+        # For SPEECH results, route through the LLM processor (which
+        # handles logging, validation, and returns the line to speak).
+        # Non-speech results are handled by the result handler (spoken
+        # status lines + HUD messages) and logged here with empty LLM
+        # fields.
+        if result.kind == ResultKind.SPEECH and self._llm_processor is not None:
+            return self._llm_processor.process(result.text)
 
         # Log through the optional logger (never breaks the loop).
         if self._logger is not None:

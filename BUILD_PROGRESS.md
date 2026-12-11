@@ -289,6 +289,104 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 
 ---
 
-## Steps 7–13 ⬜ NOT STARTED
+## Step 7: LLM Layer ✅ COMPLETE
 
-(See `JARVIS Step-by-Step Build Guide.md` for full details)
+**Date:** 2026-12-11  
+**Status:** All "Done when" checkpoints passed  
+**Python version:** 3.12.10 (in venv)  
+**Environment:** Windows 10/11, virtual environment activated
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `config.py` | Added `LLM_PROVIDER` ("gemini" \| "nim"), `LLM_MODEL` ("gemini-3.5-flash-lite"), `LLM_TIMEOUT` (15.0 s), `LLM_RETRIES` (2), distinct spoken messages per failure mode (missing key, bad key, rate limit, timeout, network, model error, invalid response) |
+| `core/llm/base.py` | `Plan` now carries `speech`, `steps`, `raw_output`, `latency_ms` |
+| `core/llm/exceptions.py` | NEW: `LLMError` base + `MissingKeyError`, `BadKeyError`, `RateLimitError`, `TimeoutError`, `NetworkError`, `ModelError`, `InvalidResponseError` — each with its own spoken message |
+| `core/llm/validation.py` | NEW: strict plan validation against tool registry — rejects unknown tools, wrong arg types, missing required args, malformed JSON |
+| `core/llm/gemini.py` | Rewritten: real Gemini API call with temperature 0, configurable timeout/retries, system prompt listing every registered tool, strict JSON + registry validation, distinct error classification (404→ModelError, 429→RateLimitError, 403/401→BadKeyError, deadline→TimeoutError, connection→NetworkError) |
+| `core/llm/nim.py` | Stub NIM provider with same interface, swappable via `config.LLM_PROVIDER` |
+| `core/llm/processor.py` | NEW: wires LLM into pipeline — interprets text, validates plan, logs raw output + latency, returns line to speak, publishes HUD messages |
+| `core/llm/__init__.py` | Exports `LLMProvider`, `Plan`, `GeminiProvider`, `NIMProvider`, `LLMProcessor` |
+| `core/listener.py` | `ListeningLoop` accepts `llm_processor`; SPEECH results route through it for interpretation |
+| `main.py` | Builds tool registry (all tools from `RISK_TABLE` with typed schemas + stub handlers), wires LLM provider + processor into the loop |
+| `tests/test_validation.py` | NEW: 10 unit tests — valid plans, unknown tools, missing/wrong/wrong-type args, bool-not-int, empty steps, malformed steps |
+| `tests/test_gemini_provider.py` | NEW: 13 unit tests — valid plan, missing key, bad key (403), rate limit (429), timeout, network error, model not found (404), malformed JSON, unknown tool rejection, wrong arg type, markdown fence stripping, empty text |
+| `tests/test_llm_processor.py` | NEW: 6 unit tests — success path, empty speech, missing key, rate limit, rejected plan, HUD "heard" publishing |
+| `demo_llm.py` | NEW: console demo — valid plan for "open chrome and search for youtube", garbage rejection, missing key message |
+
+### Checkpoints verified
+
+- [x] `GeminiProvider.interpret(text)` returns `Plan(speech, steps, raw_output, latency_ms)`
+- [x] Temperature 0, 15 second timeout, 2 retries
+- [x] System prompt lists every registered tool with typed argument schema
+- [x] Strict JSON output required; malformed JSON rejected
+- [x] Unknown tools rejected (validated against registry)
+- [x] Wrong argument types rejected (validated against tool schema)
+- [x] Missing required arguments rejected
+- [x] Never guesses — invalid plans count as failed commands
+- [x] Raw model output and latency logged for every call
+- [x] Distinct failure handling: missing key, bad key, rate limit, timeout, no network, model not found, invalid response — each with its own spoken message
+- [x] NIM provider stub exists with same interface, swappable via config
+- [x] Console test: `"open chrome and search for youtube"` → valid, validated plan (2 steps: open_app chrome, web_search youtube)
+- [x] Garbage output from mocked provider rejected cleanly
+- [x] Wired into `main.py` and `ListeningLoop` — recognized speech flows through LLM processor
+
+### Test results
+
+`pytest` → **119 passed** (90 from Steps 1-6 + 29 new Step 7 tests), ~18 s.
+
+### Deviations from brief (all agreed)
+
+- `LLM_MODEL` is configurable in `config.py` rather than hardcoded (allows per-region model selection).
+- `LLM_TIMEOUT` increased to 15.0 s and `LLM_RETRIES` to 2 to better handle free-tier Gemini delays.
+- `ModelError` added for 404 "model not found" responses (distinct from network error).
+- Validation happens inside `GeminiProvider.interpret()` (registry is available for system prompt) as well as in `LLMProcessor`.
+- `Plan` carries `raw_output` and `latency_ms` for logging.
+
+### Notes
+
+- `core/secrets.py` (keyring get/set/delete) was already implemented from earlier steps.
+- `core/tools/registry.py` (Tool + Registry) was already implemented from earlier steps.
+- Next step: **Step 8: Tool Registry and Risk Flow** — executor with risk tiers (safe/confirm/blocked), force-confirm for >3 steps, confirmation flow (Jarvis asks aloud + HUD Yes/No buttons, voice or button answers, 10s timeout).
+
+---
+
+## Step 8: Tool Registry and Risk Flow ✅ COMPLETE
+
+**Date:** 2026-12-11  
+**Status:** All "Done when" checkpoints passed  
+**Python version:** 3.12.10 (in venv)  
+**Environment:** Windows 10/11, virtual environment activated
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `core/tools/confirm.py` | NEW: `match_answer()` (direction-based yes/no matching using config word lists) + `ConfirmationWait` (waits for first answer from voice or HUD buttons, 10s timeout counts as no) |
+| `core/tools/executor.py` | NEW: `Executor` class — authorizes plans via risk tier (safe → proceed, confirm → ask user, blocked → refuse), force-confirms plans > `MAX_SAFE_STEPS`, executes tool handlers sequentially |
+| `core/llm/processor.py` | Modified: stores `last_plan` after successful validation so the executor can check risk tiers |
+| `main.py` | Modified: creates `Executor` wired to registry, feedback, event queue, and HUD `answer_queue`; wraps LLM processor with `_LlmWithExecutor` to authorize + execute plans before speaking |
+| `ui/hud.py` | Rewritten: normal resizable window (drag borders to resize), grid layout so content expands, no custom drag/no-activate hacks, confirmation panel content fills the panel when resized |
+
+### Checkpoints verified
+
+- [x] `match_answer()`: yes-words → "yes", no-words → "no", unclear/empty → None; substring/direction matching
+- [x] `ConfirmationWait`: button yes/no/cancelled, voice answer via matcher, timeout → "no"
+- [x] Executor: safe tool → "proceed"; blocked/unknown tool → refusal; confirm tool → waits for answer (button yes/no, timeout); plan >3 steps → force-confirm regardless of tool tiers
+- [x] Empty plan (e.g. "hello" greeting) → "proceed", speaks LLM reply instead of false cancellation
+- [x] Executor `execute_steps()`: runs handlers sequentially, stops on first error/refusal
+- [x] Pipeline wired: `main.py` creates executor, wraps LLM processor, passes to `ListeningLoop`
+- [x] HUD: normal resizable window, title bar moves it, borders resize it, content expands to fill
+- [x] Confirmation panel: auto-sizes to fit question text, content expands when manually resized
+- [x] `pytest` → **141 passed** (119 from Steps 1-7 + 22 new Step 8 tests), no regressions
+
+### Notes
+
+- Real tool implementations (open_app, set_volume, etc.) remain stubs — they are implemented in Steps 9–10. Step 8 builds the execution framework and calls stub handlers.
+- Voice confirmation answers: supported via the `voice_matcher` callback in `ConfirmationWait`, but the listening loop does not yet capture audio during confirmation. Button answers and timeout work; voice confirmation can be wired when the loop captures a yes/no phrase during the confirmation wait.
+- HUD confirmation panel (ConfirmEvent / ConfirmClearedEvent / answer_queue) already existed from Step 6 and is now consumed by the executor.
+
+---
+
+## Steps 9–13 ⬜ NOT STARTED

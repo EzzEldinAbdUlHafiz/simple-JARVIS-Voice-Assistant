@@ -13,8 +13,19 @@ PHRASE_TIME_LIMIT = 10.0       # maximum phrase length in seconds
 LISTEN_TIMEOUT = 5.0           # seconds to wait for a phrase start
 
 # --- LLM settings ---
-LLM_TIMEOUT = 8.0              # seconds per LLM request
-LLM_RETRIES = 1
+LLM_TIMEOUT = 15.0             # seconds per LLM request
+LLM_RETRIES = 2                # retries on timeout/failure before giving up
+LLM_PROVIDER = "gemini"        # "gemini" | "nim"
+LLM_MODEL = "gemini-3.5-flash-lite" # Gemini model name (configurable per region/availability)
+
+# --- LLM failure spoken messages (distinct per failure mode) ---
+MSG_LLM_MISSING_KEY = "I need an API key before I can answer."
+MSG_LLM_BAD_KEY = "My API key is not valid."
+MSG_LLM_RATE_LIMIT = "I've reached my request limit. Try again later."
+MSG_LLM_TIMEOUT = "I couldn't reach my brain in time. Try again."
+MSG_LLM_NETWORK = "I'm not connected to the internet."
+MSG_LLM_MODEL_ERROR = "My model is not available. Try again later."
+MSG_LLM_INVALID_RESPONSE = "I couldn't work that out. Try again."
 
 # --- Feedback / confirmation settings ---
 CONFIRMATION_TIMEOUT = 10.0    # seconds to wait for yes/no before treating as no
