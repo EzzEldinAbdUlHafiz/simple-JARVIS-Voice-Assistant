@@ -11,7 +11,7 @@ Tracks progress through the 13-step build guide. Updated after each step is comp
 - **Latest change:** Step 12 hardening — every failure path now speaks and shows
   a clear reason, the hotkey always stops speech and pending work, startup
   degrades instead of crashing, and shutdown is guarded and clean.
-- **Tests:** `pytest -q` → **283 passed** (235 after Step 11 + 48 new/expanded
+- **Tests:** `pytest -q` → **284 passed** (235 after Step 11 + 49 new/expanded
   Step 12 tests). GUI smoke test `tests/wizard_smoke.py` passes.
 - **Branch:** `dev`. Manual forced-failure checks are listed in
   `STEP12_MANUAL_TESTING.md`; earlier live checks are in
@@ -617,7 +617,7 @@ logs live in sensible folders and the app exits cleanly.
 | `ui/hud.py` | Status messages honour the event `slot` (`heard` vs status) and show errors in red; tool results and failures appear on line 2 while the heard text stays on line 1. |
 | `ui/setup_wizard.py` | `show_startup_error()` for non-fatal startup warnings. |
 | `tests/test_crash.py` | NEW: reporter logs/publishes/flashes, speech is throttled, re-entrancy is safe, install is guarded. |
-| `tests/test_main.py` | NEW: hotkey preferred/fallback/all-fail behaviour. |
+| `tests/test_main.py` | NEW: hotkey preferred/fallback/all-fail behaviour, plus a full startup/shutdown wiring smoke test (fake HUD/wizard/loop) that catches constructor-argument mistakes before launch. |
 | `tests/test_logger.py`, `test_llm_processor.py`, `test_listener.py`, `test_recognizer.py`, `test_state_machine.py`, `test_executor.py`, `test_notes.py`, `test_timers.py`, `test_feedback.py`, `test_answer.py`, `test_apps.py`, `test_brightness.py`, `test_volume.py` | Expanded with 48 Step 12 tests covering every failure path above. |
 | `STEP12_MANUAL_TESTING.md` | NEW: failure matrix (A1–A13), stop matrix (B1–B10), folders/exit matrix (C1–C9), regression and troubleshooting. |
 | `README.md` | Exact folder layout, "Errors and stopping" section, troubleshooting rows. |
@@ -634,9 +634,9 @@ logs live in sensible folders and the app exits cleanly.
 | 5 | Startup fallbacks and clean shutdown | 274 |
 | 6 | Tool failure messages and timer/note behaviour | 283 |
 | 7 | HUD clarity | 283 |
-| 8 | Docs and regression | 283 |
+| 8 | Docs and regression | 284 |
 
-Final: `pytest -q` → **283 passed**, 3 warnings (pre-existing `audioop`/`aifc`
+Final: `pytest -q` → **284 passed**, 3 warnings (pre-existing `audioop`/`aifc`
 deprecations and the `google.generativeai` end-of-support notice).
 `tests/wizard_smoke.py` → "Wizard smoke test passed."
 

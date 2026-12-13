@@ -604,7 +604,7 @@ def main() -> None:
         publish=lambda event: event_queue.put(event),
         feedback=feedback,
         state_machine=sm,
-        log=log,
+        logger=log,
     )
     crash.install(hud.root)
 

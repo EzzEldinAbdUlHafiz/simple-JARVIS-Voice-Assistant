@@ -59,7 +59,7 @@ With the venv activated you can use plain `python` and `pytest` instead of
 .\.venv\Scripts\python.exe tests\wizard_smoke.py
 ```
 
-Expected: `283 passed` and `Wizard smoke test passed.`
+Expected: `284 passed` and `Wizard smoke test passed.`
 
 ### Start Jarvis
 
