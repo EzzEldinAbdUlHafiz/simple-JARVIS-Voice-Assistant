@@ -10,14 +10,17 @@ Tracks progress through the 13-step build guide. Updated after each step is comp
 - **Step 13 (packaging):** ✅ COMPLETE — pinned requirements, finished README,
   hardened launch scripts, and a clean-install verification in a fresh virtual
   environment.
-- **Latest change:** Step 13 packaging and documentation; see
-  `STEP13_CLEAN_INSTALL.md` for the fresh-venv results.
-- **Tests:** `pytest -q` → **284 passed** in both the development and clean
-  environments. GUI smoke test `tests/wizard_smoke.py` passes in both.
+- **Post-guide (Windows exe):** ✅ COMPLETE — `dist\JARVIS.exe` builds via
+  PyInstaller, boots, and closes cleanly; see `PACKAGING.md`.
+- **Latest change:** Windows exe packaging (spec, build script, icon, frozen
+  notes path, HUD icon); see `PACKAGING.md` for build and verification details.
+- **Tests:** `pytest -q` → **286 passed** (284 + 2 new packaging tests). GUI
+  smoke test `tests/wizard_smoke.py` passes.
 - **Branch:** `dev`. Manual forced-failure checks are listed in
   `STEP12_MANUAL_TESTING.md`; earlier live checks are in
   `STEP11_MANUAL_TESTING.md` and `STEP10_MANUAL_TESTING.md`. The remaining
-  interactive clean-account checklist is in `STEP13_CLEAN_INSTALL.md`.
+  interactive clean-account checklist is in `STEP13_CLEAN_INSTALL.md` and the
+  exe manual checklist is in `PACKAGING.md` §4.
 
 ---
 
@@ -792,3 +795,53 @@ suite passed with them.
   the exact checklist.
 - Expected warnings remain: `google.generativeai` end-of-support and
   `audioop`/`aifc` deprecations from `SpeechRecognition` on Python 3.12.
+
+---
+
+## Post-guide: Windows executable (.exe) ✅ COMPLETE
+
+**Date:** 2026-12-13  
+**Status:** `dist\JARVIS.exe` builds, boots and closes cleanly  
+**Tool:** PyInstaller 6.16.0 (build-time only, `requirements-build.txt`)  
+**Docs:** `PACKAGING.md`
+
+### Goal
+
+Ship JARVIS as a single portable Windows executable for GitHub Releases, so
+users without Python can run it. Docker was rejected: containers have no
+Windows desktop, microphone, audio devices or global keyboard hook.
+
+### What was added
+
+| File | Purpose |
+|------|---------|
+| `jarvis.spec` | PyInstaller one-file spec: windowed, icon, customtkinter data, hidden imports for the lazily imported Windows libraries (pycaw, screen-brightness-control, pywinauto, pyautogui, pywin32/WMI, comtypes) and all google.generativeai submodules; excludes test tooling and heavy unused libraries. |
+| `build_exe.bat` | One-command build: checks the venv, installs PyInstaller if missing, cleans `build\`/`dist\`, runs PyInstaller, reports the result and pauses on failure. |
+| `requirements-build.txt` | Build-time-only pin (`pyinstaller==6.16.0`). |
+| `packaging/make_icon.py` | Pure-stdlib generator for `assets/jarvis.ico` (HUD ring motif). |
+| `assets/jarvis.ico` | Generated icon, used on the exe, taskbar and HUD title bar. |
+| `PACKAGING.md` | Build instructions, contents, verification results, GitHub Release steps, SmartScreen notice, limitations. |
+
+### Code changes (guarded, no feature changes)
+
+- `core/tools/notes.py`: when frozen, notes save next to the executable instead
+  of the read-only temp extraction folder; unchanged for source runs.
+- `ui/hud.py`: `_set_window_icon()` shows the bundled icon on the title bar;
+  silently skipped if unavailable.
+- `tests/test_notes.py`: two new tests for the frozen/unfrozen notes path.
+
+### Verified
+
+| Check | Result |
+|---|---|
+| `build_exe.bat` | PASS — `dist\JARVIS.exe` ≈ 84 MB |
+| `JARVIS.exe --help` | Exit code 0 (all bundled imports work) |
+| `JARVIS.exe --session` | Boots; HUD window visible; alive after 25–30 s |
+| Graceful window close | 0 processes remaining; 0 `%TEMP%\_MEI*` leftovers |
+| `pytest -q` | **286 passed** |
+
+### Pending
+
+- Interactive exe checks with a real microphone and Gemini key (wizard, hotkey,
+  one command per tool, voice note location) — checklist in `PACKAGING.md` §4.
+- GitHub Release upload of `dist\JARVIS.exe` (manual; steps in `PACKAGING.md` §5).

@@ -118,6 +118,20 @@ hotkey to wake it.
 If the virtual environment or dependencies are missing, `run.bat` prints the
 exact commands to run and waits for a keypress.
 
+### Run without Python (`JARVIS.exe`)
+
+A single portable `JARVIS.exe` (~84 MB) is published on the project's GitHub
+**Releases** page. Download it, double-click it, and the full assistant runs —
+no Python or virtual environment needed. First launch shows the same setup
+wizard; settings and the API key live in the same places as the source version,
+and voice notes are saved to a `voice notes\` folder **next to the exe**.
+
+Two notes: the exe needs ~5–10 s to unpack before the HUD appears, and because
+it is unsigned, SmartScreen shows "Windows protected your PC" on first run —
+choose *More info → Run anyway*.
+
+To build the exe yourself, see `PACKAGING.md`.
+
 ---
 
 ## First run
@@ -262,7 +276,7 @@ Windows Credential Manager.
 | Settings | `%APPDATA%\Jarvis\settings.json` |
 | Microphone calibration | `%APPDATA%\Jarvis\calibration.json` |
 | Audio cues | `%APPDATA%\Jarvis\cues\wake.wav`, `sleep.wav`, `error.wav` |
-| Voice notes | `<project>\voice notes\voice_note_YYYYMMDD_HHMMSS.mp3` |
+| Voice notes | `<project>\voice notes\voice_note_YYYYMMDD_HHMMSS.mp3` (next to `JARVIS.exe` in the packaged exe) |
 | API key | Windows Credential Manager, service `jarvis` |
 
 Timers live in memory only: they keep running while the HUD is open and are
@@ -301,7 +315,7 @@ or directly:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Expected: **284 passed** (at the time of this build). Warnings about
+Expected: **286 passed** (at the time of this build). Warnings about
 `google.generativeai` end-of-support and `audioop` deprecation are expected.
 
 The GUI smoke test builds the wizard and settings windows hidden:
@@ -381,7 +395,7 @@ jarvis/
     hud.py                 always-on-top HUD
     ring.py                state animations
     setup_wizard.py        first-run wizard and settings window
-  tests/                   284 unit tests + wizard/smoke helpers
+  tests/                   286 unit tests + wizard/smoke helpers
 ```
 
 ---

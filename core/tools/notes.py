@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import sys
 from pathlib import Path
 
 import lameenc
@@ -33,9 +34,17 @@ def configure(state_machine=None) -> None:
     _state_machine = state_machine
 
 
-# Folder for saved notes: a "voice notes" folder in the project directory.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-NOTES_DIR = PROJECT_ROOT / "voice notes"
+def _notes_dir() -> Path:
+    """Folder for saved notes: "voice notes" next to the code — or next to
+    the executable when running frozen (PyInstaller), where ``__file__``
+    points inside the temporary extraction folder and may be read-only.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "voice notes"
+    return Path(__file__).resolve().parent.parent.parent / "voice notes"
+
+
+NOTES_DIR = _notes_dir()
 
 # MP3 encoding settings (128 kbps, good quality, mono mic input).
 MP3_BITRATE = 128

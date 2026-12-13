@@ -17,8 +17,10 @@ the available space.
 
 import logging
 import queue
+import sys
 import time
 import tkinter as tk
+from pathlib import Path
 from tkinter import messagebox
 
 import customtkinter as ctk
@@ -65,6 +67,7 @@ class HUD:
         self.on_settings = None
 
         self.root = ctk.CTk()
+        self._set_window_icon()
 
         # Canvas items created once (needed by _draw_ring).
         self._ring_oval = None
@@ -97,6 +100,24 @@ class HUD:
 
         # Handle window close.
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _set_window_icon(self) -> None:
+        """Show the JARVIS icon on the title bar (cosmetic, never fatal).
+
+        The icon ships in ``assets/`` — next to the source tree, or inside
+        the PyInstaller extraction folder (``sys._MEIPASS``) when frozen.
+        """
+        try:
+            base = (
+                Path(getattr(sys, "_MEIPASS", ""))
+                if getattr(sys, "frozen", False)
+                else Path(__file__).resolve().parent.parent
+            )
+            icon = base / "assets" / "jarvis.ico"
+            if icon.exists():
+                self.root.iconbitmap(default=str(icon))
+        except Exception:  # pragma: no cover - cosmetic only
+            log.debug("Could not set the window icon", exc_info=True)
 
     # ------------------------------------------------------------------ #
     # Window construction
