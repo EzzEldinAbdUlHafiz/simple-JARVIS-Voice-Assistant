@@ -326,22 +326,21 @@ The GUI smoke test builds the wizard and settings windows hidden:
 
 Expected output: `Wizard smoke test passed.`
 
-Demos for individual layers (state machine, listener, feedback, LLM, HUD) are in
-`demo_state_machine.py`, `demo_listener.py`, `demo_feedback.py`, `demo_llm.py`
-and `tests/hud_demo.py`.
+Layer demos were removed during cleanup; the HUD smoke test is in
+`tests/wizard_smoke.py`.
 
 ---
 
 ## Clean-install verification
 
 The pinned requirements were installed into a brand-new virtual environment and
-the full test suite, import check and wizard smoke test were run there. The exact
-commands, versions and results are recorded in
-[`STEP13_CLEAN_INSTALL.md`](STEP13_CLEAN_INSTALL.md).
+the full test suite, import check and wizard smoke test were run there. Results
+are recorded in `PACKAGING.md` (section 4, verification performed).
 
 The remaining manual step — signing in to a completely fresh Windows user account
 and following this README end to end with a real microphone and Gemini key — is
-listed there as a checklist, because it needs interactive access to the desktop.
+listed in `PACKAGING.md` (section 4, remaining manual checks), because it needs
+interactive access to the desktop.
 
 ---
 
@@ -365,8 +364,8 @@ listed there as a checklist, because it needs interactive access to the desktop.
 | Voice note says `I can't access the microphone.` | Mic failed during recording (not silence) | Check the device and retry. |
 | Hotkey works but nothing is transcribed | No internet, or speech service temporarily down | Check the connection; Jarvis speaks the service-failure message. |
 
-See `STEP12_MANUAL_TESTING.md` for the full forced-failure matrix and
-`STEP11_MANUAL_TESTING.md` for wizard/settings checks.
+Manual forced-failure and wizard checks were removed during cleanup; the HUD
+smoke test is in `tests/wizard_smoke.py`.
 
 ---
 
