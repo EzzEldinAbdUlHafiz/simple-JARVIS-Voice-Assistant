@@ -1,15 +1,36 @@
-SpeechRecognition
-PyAudio
-pyttsx3
-keyboard
-customtkinter
-keyring
-pyautogui
-pywinauto
-pycaw
-comtypes
-screen-brightness-control
-google-generativeai
-lameenc
-requests
-pytest
+# JARVIS dependencies — exact versions verified on Windows 10/11 with
+# 64-bit Python 3.12.10. Install with:
+#   .venv\Scripts\python -m pip install -r requirements.txt
+
+# Speech input and recognition
+SpeechRecognition==3.18.0
+PyAudio==0.2.14
+
+# Voice output and interface sounds
+pyttsx3==2.99
+
+# Global hotkey and desktop UI
+keyboard==0.13.5
+customtkinter==6.0.0
+
+# Windows Credential Manager (API key storage)
+keyring==25.7.0
+
+# Windows automation and desktop control
+PyAutoGUI==0.9.54
+pywinauto==0.6.9
+pycaw==20260927
+comtypes==1.5.0
+screen-brightness-control==0.27.2
+
+# Language model
+google-generativeai==0.8.6
+
+# MP3 encoding for voice notes
+lameenc==1.9.0
+
+# HTTP (used by the Google client stack)
+requests==2.34.2
+
+# Test runner
+pytest==9.2.0

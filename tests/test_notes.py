@@ -1,5 +1,7 @@
 """Tests for core/tools/notes.py — MP3 voice note recording and saving."""
 
+from pathlib import Path
+
 import pytest
 
 import config
@@ -209,3 +211,27 @@ def test_voice_note_cancelled_after_sleep_is_not_saved(monkeypatch, tmp_path) ->
     assert saved == []
     notes_dir = tmp_path / "notes"
     assert not notes_dir.exists() or not any(notes_dir.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# Packaging: the notes folder must resolve next to the exe when frozen
+# ---------------------------------------------------------------------------
+
+def test_notes_dir_next_to_executable_when_frozen(monkeypatch, tmp_path) -> None:
+    """A PyInstaller build saves notes beside JARVIS.exe, not in _MEIPASS."""
+    monkeypatch.setattr(notes.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(
+        notes.sys, "executable", str(tmp_path / "JARVIS.exe")
+    )
+
+    assert notes._notes_dir() == tmp_path / "voice notes"
+
+
+def test_notes_dir_next_to_project_when_not_frozen(monkeypatch) -> None:
+    """Normal (source) runs keep notes in the project's voice notes folder."""
+    monkeypatch.delattr(notes.sys, "frozen", raising=False)
+
+    expected = (
+        Path(notes.__file__).resolve().parent.parent.parent / "voice notes"
+    )
+    assert notes._notes_dir() == expected
