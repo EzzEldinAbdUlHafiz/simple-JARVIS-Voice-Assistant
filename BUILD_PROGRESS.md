@@ -4,18 +4,20 @@ Tracks progress through the 13-step build guide. Updated after each step is comp
 
 ## Current status (2026-12-13)
 
-- **Steps 1–12:** ✅ COMPLETE — the full voice pipeline, risk/confirmation flow,
-  all tools, HUD, setup wizard, settings, session mode and the hardening pass
-  are implemented.
-- **Step 13 (packaging):** ⬜ NOT STARTED.
-- **Latest change:** Step 12 hardening — every failure path now speaks and shows
-  a clear reason, the hotkey always stops speech and pending work, startup
-  degrades instead of crashing, and shutdown is guarded and clean.
-- **Tests:** `pytest -q` → **284 passed** (235 after Step 11 + 49 new/expanded
-  Step 12 tests). GUI smoke test `tests/wizard_smoke.py` passes.
+- **Steps 1–13:** ✅ COMPLETE — the full voice pipeline, risk/confirmation flow,
+  all tools, HUD, setup wizard, settings, session mode, the hardening pass and
+  packaging are implemented.
+- **Step 13 (packaging):** ✅ COMPLETE — pinned requirements, finished README,
+  hardened launch scripts, and a clean-install verification in a fresh virtual
+  environment.
+- **Latest change:** Step 13 packaging and documentation; see
+  `STEP13_CLEAN_INSTALL.md` for the fresh-venv results.
+- **Tests:** `pytest -q` → **284 passed** in both the development and clean
+  environments. GUI smoke test `tests/wizard_smoke.py` passes in both.
 - **Branch:** `dev`. Manual forced-failure checks are listed in
   `STEP12_MANUAL_TESTING.md`; earlier live checks are in
-  `STEP11_MANUAL_TESTING.md` and `STEP10_MANUAL_TESTING.md`.
+  `STEP11_MANUAL_TESTING.md` and `STEP10_MANUAL_TESTING.md`. The remaining
+  interactive clean-account checklist is in `STEP13_CLEAN_INSTALL.md`.
 
 ---
 
@@ -685,4 +687,108 @@ commit time; automated coverage exercises the same paths with fakes.
 
 ---
 
-## Step 13: Packaging ⬜ NOT STARTED
+## Step 13: Packaging and Documentation ✅ COMPLETE
+
+**Date:** 2026-12-13  
+**Status:** All guide checkpoints implemented; clean install verified in a fresh
+virtual environment  
+**Python version:** 3.12.10 (64-bit, venv)  
+**Environment:** Windows 10/11, virtual environment activated  
+**Plan:** `step 13 plan.md`  
+**Verification log:** `STEP13_CLEAN_INSTALL.md`
+
+### Goal
+
+Make the project reproducible and usable from the README alone: pinned
+dependencies, complete setup and command documentation, a launcher that explains
+missing prerequisites, and a clean-install check.
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `requirements.txt` | All 15 top-level packages pinned to the versions verified in the working `.venv`, grouped with comments (speech, UI, Windows control, LLM, notes, tests). |
+| `README.md` | Rewritten and completed: prerequisites (including the Python 3.12 / PyAudio caveat), setup from scratch, how to get a Gemini key, first-run wizard, hotkey/stop semantics, all 13 tools with example phrases, confirmation and safety, session mode, settings, exact file locations, privacy, tests, clean-install summary, project layout, known limitations, and a troubleshooting table covering PyAudio, hotkey conflicts, rate limits, keyring, brightness, audio output and TTS. |
+| `run.bat` | Starts `main.py %*` with `.venv\Scripts\python.exe` directly (no activation dependency), checks the core imports first, prints exact remediation commands if the venv or dependencies are missing, and pauses on a non-zero exit. |
+| `run_tests.bat` | Uses the venv interpreter directly with the same missing-venv guidance; keeps the PASS/FAIL message and pause. |
+| `STEP13_CLEAN_INSTALL.md` | NEW: exact clean-install commands, installed versions, `pip check`, import check, test count, wizard smoke result, environment note, cleanup, and the remaining interactive clean-Windows-account checklist. |
+| `step 13 plan.md` | NEW: plan and decisions. |
+| `BUILD_PROGRESS.md` | This section and the updated status block. |
+
+No source modules, tests, config values, tool schemas, risk tiers, HUD layout or
+runtime behaviour were changed.
+
+### Pinned versions
+
+```
+SpeechRecognition==3.18.0   PyAudio==0.2.14            pyttsx3==2.99
+keyboard==0.13.5            customtkinter==6.0.0      keyring==25.7.0
+PyAutoGUI==0.9.54           pywinauto==0.6.9          pycaw==20260927
+comtypes==1.5.0             screen-brightness-control==0.27.2
+google-generativeai==0.8.6  lameenc==1.9.0            requests==2.34.2
+pytest==9.2.0
+```
+
+### Checkpoints verified
+
+- [x] `requirements.txt` pins every top-level package to a tested version;
+      `pip install -r requirements.txt` is already satisfied in `.venv`, and
+      `pip check` reports no broken requirements.
+- [x] README covers prerequisites, setup commands, how to get a Gemini key,
+      first-run steps, the hotkey, every supported command with examples,
+      session mode, log/note locations, privacy, tests and troubleshooting for
+      PyAudio, hotkey conflicts and rate limits.
+- [x] `run.bat` activates the project environment (by invoking its interpreter)
+      and starts the app, forwards `--session`, checks dependencies, and pauses
+      with remediation instructions on failure.
+- [x] Clean install performed in a brand-new venv from the pins: install passed,
+      `pip check` clean, `import main` and the core libraries passed,
+      **284 tests passed**, and `tests/wizard_smoke.py` printed
+      `Wizard smoke test passed.`
+- [x] `pytest -q` in the development venv still → **284 passed**.
+- [x] The only remaining step is interactive: a real clean Windows user account
+      with a live microphone and Gemini key, listed as a checklist in
+      `STEP13_CLEAN_INSTALL.md`.
+
+### Clean-install summary
+
+Fresh `%TEMP%\opencode\jarvis-clean-venv` created with `py -3.12 -m venv`:
+
+| Check | Result |
+|---|---|
+| Install from pinned `requirements.txt` | PASS |
+| `pip check` | `No broken requirements found.` |
+| Import `main` + core libraries | `imports ok` |
+| `pytest -q` | **284 passed**, 3 expected warnings, 30.73 s |
+| `tests\wizard_smoke.py` | 6 wizard pages, settings tabs, PASS |
+
+The clean environment resolved three newer transitive patch versions
+(`google-auth` 2.63.5, `google-api-python-client` 2.204.1, `idna` 3.22); the full
+suite passed with them.
+
+### Deviations from the plan (all deliberate)
+
+- `run.bat` calls `.venv\Scripts\python.exe` directly instead of
+  `activate.bat`, so a PowerShell execution-policy block or an activation
+  failure cannot send the app to the wrong interpreter. It still runs entirely
+  inside the project venv.
+- `run_tests.bat` was aligned with the same direct-interpreter pattern.
+- No PowerShell `run.ps1` was added; the guide only requires one short run
+  script.
+- Only top-level packages are pinned, not the full transitive tree. The clean
+  install proves the pins resolve to a green environment; `STEP13_CLEAN_INSTALL.md`
+  notes the three transitive version differences and the `pip freeze` option for
+  exact reproduction.
+- The clean install used `--index-url https://pypi.org/simple` because the test
+  machine has an unreachable extra index configured globally. This is an
+  environment quirk, not a project requirement.
+
+### Notes
+
+- The README is now the single entry point: a new user can go from installing
+  Python to a running HUD without reading the build guide.
+- Interactive verification on a second Windows account is still pending; it
+  requires a real microphone and Gemini key. `STEP13_CLEAN_INSTALL.md` contains
+  the exact checklist.
+- Expected warnings remain: `google.generativeai` end-of-support and
+  `audioop`/`aifc` deprecations from `SpeechRecognition` on Python 3.12.
