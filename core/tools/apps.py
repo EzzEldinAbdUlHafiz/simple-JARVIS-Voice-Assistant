@@ -11,6 +11,7 @@ import contextlib
 import io
 import logging
 import os
+import re
 import shutil
 import subprocess
 
@@ -102,6 +103,42 @@ def open_app(arguments: dict) -> str:
         return f"Error: could not open {name} ({exc})."
 
 
+def connect_window(app_name: str, timeout: float = 3.0):
+    """Connect to a top-level window matching ``app_name`` (case-insensitive).
+
+    pywinauto's ``title_re`` is case-sensitive, so a lowercase friendly name
+    like "notepad" never matched the real window title "Untitled - Notepad".
+    This helper matches case-insensitively against the window title and the
+    window class name (classic Notepad's class is "Notepad"), then falls back
+    to a process-path match.
+
+    Returns a connected pywinauto Application wrapper, or None if no window
+    was found. Never raises.
+    """
+    try:
+        from pywinauto import Application  # imported lazily to keep module light
+    except Exception:  # pragma: no cover - pywinauto is a dependency
+        return None
+
+    key = app_name.strip().lower()
+    # Word-boundary match avoids false positives ("password" matching "word").
+    pattern = rf"(?i).*\b{re.escape(key)}\b.*"
+
+    err_buffer = io.StringIO()
+    for attempt in (
+        lambda: Application(backend="uia").connect(title_re=pattern, timeout=timeout),
+        lambda: Application(backend="uia").connect(class_name_re=pattern, timeout=timeout),
+        lambda: Application(backend="uia").connect(path=key + ".exe", timeout=timeout),
+    ):
+        try:
+            with contextlib.redirect_stderr(err_buffer):
+                return attempt()
+        except Exception:
+            continue  # try the next connection method
+
+    return None
+
+
 def close_app(arguments: dict) -> str:
     """Close an application politely via pywinauto where possible.
 
@@ -115,54 +152,25 @@ def close_app(arguments: dict) -> str:
     if not name:
         return "Refused: no app name provided."
 
+    app = connect_window(name, timeout=3.0)
+    if app is None:
+        log.warning("Could not close %s — no matching window found.", name)
+        return f"Error: could not close {name} (no matching window)."
+
     try:
-        from pywinauto import Application  # imported lazily to keep module light
-    except Exception as exc:  # pragma: no cover - pywinauto is a dependency
-        return f"Error: pywinauto unavailable ({exc})."
-
-    # pywinauto retries internally and prints tracebacks on each failure;
-    # suppress stderr so the caller only sees the final result string.
-    err_buffer = io.StringIO()
-    for attempt in (
-        lambda: Application(backend="uia").connect(path=name + ".exe"),
-        lambda: Application(backend="uia").connect(title_re=f".*{name}.*", timeout=2),
-    ):
-        try:
-            with contextlib.redirect_stderr(err_buffer):
-                app = attempt()
-            app.kill()
-            log.info("Closed app: %s", name)
-            return f"Closed {name}."
-        except Exception:
-            continue  # try the next connection method
-
-    log.warning("Could not close %s — no matching window found.", name)
-    return f"Error: could not close {name} (no matching window)."
+        app.kill()
+        log.info("Closed app: %s", name)
+        return f"Closed {name}."
+    except Exception as exc:  # pragma: no cover - defensive
+        log.exception("Failed to close %s", name)
+        return f"Error: could not close {name} ({exc})."
 
 
 def is_app_running(name: str) -> bool:
     """Check if a window matching the given app name is currently open.
 
-    Uses pywinauto to search for a window whose title contains the
-    friendly name (case-insensitive). Returns True if found, False
-    otherwise. Never raises.
+    Uses :func:`connect_window` (case-insensitive title/class matching).
+    Returns True if found, False otherwise. Never raises.
     """
-    import contextlib
-    import io
-
-    try:
-        from pywinauto import Application  # imported lazily
-    except Exception:  # pragma: no cover - pywinauto is a dependency
-        return False
-
-    err_buffer = io.StringIO()
-    try:
-        with contextlib.redirect_stderr(err_buffer):
-            app = Application(backend="uia").connect(
-                title_re=f".*{name}.*", timeout=2
-            )
-        # If we got here, a matching window exists.
-        return True
-    except Exception:
-        return False
+    return connect_window(name, timeout=2.0) is not None
 

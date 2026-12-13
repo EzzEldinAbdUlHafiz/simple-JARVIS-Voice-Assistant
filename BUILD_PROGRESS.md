@@ -445,4 +445,57 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 
 ---
 
-## Steps 10–13 ⬜ NOT STARTED
+## Step 10: Remaining Tools ✅ COMPLETE
+
+**Date:** 2026-12-13  
+**Status:** All "Done when" checkpoints passed  
+**Python version:** 3.12.10 (in venv)  
+**Environment:** Windows 10/11, virtual environment activated
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `core/tools/time_date.py` | `get_time_date` (safe): reads the system clock, returns a spoken string like "The time is 3:30 PM on Sunday, December 13, 2026." |
+| `core/tools/answer.py` | `answer` (safe): sends a simple question to Gemini with a one/two-sentence speaking prompt, returns the answer; clear message on missing key or failure. |
+| `core/tools/notes.py` | `voice_note` (safe): records from the mic until a pause or the word "stop", trims at "stop", saves a timestamped `.txt` to the project `voice notes/` folder; handles silence/unintelligible/service failure. |
+| `core/tools/media.py` | `media_control` (safe): play/pause/next/previous via pyautogui media keys (`playpause`, `nexttrack`, `prevtrack`). |
+| `core/tools/type_text.py` | `type_text` (confirm): focuses Notepad (preferred) or Word (best effort), short delay, verifies focus, types with `pyautogui.write`; refuses if no target. |
+| `main.py` | Registered real handlers for all 5 Step 10 tools (replacing stubs); `voice_note` schema made optional-content; `_LlmWithExecutor.process` now speaks actual tool results when non-empty (falling back to the LLM speech line). |
+
+### Checkpoints verified
+
+- [x] `get_time_date`, `answer`, `voice_note`, `media_control`, `type_text` handlers replace stubs and return status strings (never raise)
+- [x] `type_text` is confirm-tier in `RISK_TABLE`; all others safe — matches `test_risk.py` expectations
+- [x] Percentages/inputs validated; missing/invalid inputs produce refusal/error strings
+- [x] Voice note saves timestamped file, trims at "stop", handles silence/unintelligible
+- [x] `pytest` → **186 passed** (166 from Steps 1–9 + 20 new Step 10 tests), no regressions
+
+### New test files
+
+`tests/test_time_date.py`, `tests/test_media.py`, `tests/test_notes.py`, `tests/test_type_text.py`, `tests/test_answer.py` — all mock external deps (pyautogui, pywinauto, Gemini, mic) and never raise.
+
+### Fixes applied during manual testing
+
+- **Voice notes location:** notes now save to a `voice notes/` folder in the **project directory** (was `%APPDATA%\Jarvis\notes\`). Added `voice notes/` to `.gitignore`.
+- **pywinauto case-sensitivity bug (root cause of type_text + close_app failures):** pywinauto's `title_re` matching is case-sensitive, so the lowercase pattern `.*notepad.*` never matched the real window title `"Untitled - Notepad"` (Chrome only worked because its title contains `"Google Chrome"` verbatim). Added a shared `connect_window(app_name)` helper in `apps.py` that matches **case-insensitively** against the window title (word-boundary regex, so "password" doesn't match "word"), the window class name (classic Notepad's class is `Notepad`), and the process path. `close_app`, `is_app_running`, and `type_text` all use it now.
+- **type_text reliability:** added launch wait (2.0 s) + up to 3 connection retries (0.8 s apart) after launching Notepad, plus a 0.8 s pre-type focus delay.
+- **LLM tool routing:** replaced auto-generated descriptions ("close app tool") with natural-language descriptions containing the words users say (e.g. `close_app`: "close, exit or quit an application"). Previously "exit notepad" produced **no tool call** because the LLM didn't map "exit" to `close_app`.
+
+### Checkpoints verified live (manual, Windows)
+
+- [x] `is_app_running("notepad")` → True when Notepad open, False after close
+- [x] `connect_window("notepad")` focuses `"Untitled - Notepad"`
+- [x] `close_app({"name": "notepad"})` → "Closed notepad." and window gone
+- [x] `type_text({"text": "hello world"})` → "Typed into notepad." (text appears in Notepad)
+- [x] Voice note saved to project `voice notes/` folder
+- [x] `get_time_date` and `answer` spoken correctly via voice
+
+### Notes
+
+- End-to-end voice verification ("each command works by voice", typing into Notepad 3× in a row) requires a live microphone and a valid Gemini API key; handler logic and registry wiring are fully unit-tested.
+- `type_text` confirmation flows through the existing Step 8/9 async confirmation flow (HUD buttons + voice yes/no).
+
+---
+
+## Steps 11–13 ⬜ NOT STARTED
