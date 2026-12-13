@@ -31,6 +31,98 @@ Each failure row checks three things:
 
 ---
 
+## 0. Command runbook (copy/paste)
+
+Run everything from the project root in PowerShell:
+
+```powershell
+cd C:\Users\ezzel\OneDrive\Desktop\jarvis
+```
+
+### Pre-flight: automated baseline
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe tests\wizard_smoke.py
+```
+
+Expected: `283 passed` and `Wizard smoke test passed.`
+
+### Start Jarvis
+
+```powershell
+# normal launch
+.\run.bat
+
+# test-session launch (no wizard, three PASS/FAIL checks)
+.\run.bat --session
+```
+
+### Reset to a fresh first run
+
+```powershell
+Remove-Item "$env:APPDATA\Jarvis" -Recurse -Force -ErrorAction SilentlyContinue
+.\.venv\Scripts\python.exe -c "from core.secrets import delete_key; delete_key()"
+.\run.bat
+```
+
+### Hardware / key checks
+
+```powershell
+# microphone: lists devices, records 2 s, prints "Microphone test passed."
+.\.venv\Scripts\python.exe mic_test.py
+
+# saved key: prints (True, 'API key works.') or NO KEY
+.\.venv\Scripts\python.exe -c "from core.secrets import get_key; from core.llm.gemini import test_api_key; k=get_key(); print('NO KEY' if not k else test_api_key(k))"
+```
+
+### Inject failures
+
+```powershell
+# A4/A5: bad or revoked key
+.\.venv\Scripts\python.exe -c "from core.secrets import set_key; set_key('invalid-key')"
+
+# A7: no key at all
+.\.venv\Scripts\python.exe -c "from core.secrets import delete_key; delete_key()"
+
+# A8: a handler that raises; expect the sanitized Error line
+.\.venv\Scripts\python.exe -c "from core.tools.registry import Registry, Tool; from core.tools.executor import Executor; r=Registry(); r.register(Tool('get_time_date', {'properties': {}, 'required': []}, 'test', lambda a: 1/0)); print(Executor(r)._execute_step({'tool': 'get_time_date', 'arguments': {}}))"
+
+# A12: delete the log/settings folder, then launch and run one command
+Remove-Item "$env:APPDATA\Jarvis" -Recurse -Force -ErrorAction SilentlyContinue
+```
+
+For A1/A2 (mic), A3 (network) and A11 (output device), use Windows Settings:
+
+```powershell
+start ms-settings:sound        # input/output devices
+start ms-settings:network-wifi # toggle Wi-Fi for A3
+```
+
+### Inspect results
+
+```powershell
+# stored files and folders
+Get-ChildItem "$env:APPDATA\Jarvis" -Force
+Get-Content "$env:APPDATA\Jarvis\settings.json"
+Get-ChildItem ".\voice notes" -ErrorAction SilentlyContinue
+
+# last command log entries (one JSON line per cycle)
+Get-Content "$env:APPDATA\Jarvis\commands.jsonl" -Tail 5
+
+# leftover app processes after closing the HUD
+Get-Process python -ErrorAction SilentlyContinue | Select-Object Id, StartTime, Path
+```
+
+### Restore after a forced failure
+
+```powershell
+# remove the fake key, then re-enter the real one via the gear/wizard
+.\.venv\Scripts\python.exe -c "from core.secrets import delete_key; delete_key()"
+```
+
+---
+
 ## A. Failure injection
 
 | # | Force | Steps | Expected spoken + HUD |
