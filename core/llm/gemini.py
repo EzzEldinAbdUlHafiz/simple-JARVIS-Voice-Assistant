@@ -118,6 +118,33 @@ def _classify_error(exc: Exception) -> LLMError:
     return NetworkError()
 
 
+def test_api_key(api_key: str, model_name: str | None = None) -> tuple[bool, str]:
+    """Send one tiny request to verify an API key.
+
+    Used by the setup wizard and the session self-check. Returns
+    ``(ok, message)`` where ``message`` is spoken-ready. The key is never
+    logged, printed, or included in the returned message. A single
+    request is made with no retries so the check stays cheap.
+    """
+    if not api_key or not api_key.strip():
+        return False, "No API key was entered."
+
+    try:
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel(model_name=model_name or config.LLM_MODEL)
+        response = model.generate_content(
+            contents="Reply with the single word OK.",
+            generation_config={"temperature": 0},
+            request_options={"timeout": config.LLM_TIMEOUT},
+        )
+        if not response.text:
+            return False, config.MSG_LLM_INVALID_RESPONSE
+        return True, "API key works."
+    except Exception as exc:  # noqa: BLE001 - classify every failure
+        error = _classify_error(exc)
+        return False, error.spoken_message
+
+
 class GeminiProvider(LLMProvider):
     """Gemini free-tier provider.
 

@@ -391,6 +391,49 @@ class StateMachine:
             self._registered = False
             self._hotkey = None
 
+    def is_hotkey_registered(self) -> bool:
+        """Return True if a global hotkey is currently registered."""
+        with self._lock:
+            return self._registered
+
+    def reregister_hotkey(self, new_hotkey: str) -> None:
+        """Replace the registered global hotkey with ``new_hotkey``.
+
+        Removes the current hotkey (if any), registers the new one, and
+        on failure rolls back so the old hotkey keeps working. Raises the
+        same clear :class:`RuntimeError` as :meth:`register_hotkey` when
+        the new hotkey cannot be registered (most commonly a conflict
+        with another application's hotkey).
+        """
+        with self._lock:
+            old_hotkey = self._hotkey
+            was_registered = self._registered
+
+        if was_registered and old_hotkey is not None:
+            try:
+                keyboard.remove_hotkey(old_hotkey)
+            except Exception:
+                pass
+
+        try:
+            keyboard.add_hotkey(new_hotkey, self.toggle_wake)
+        except Exception as exc:
+            # Roll back so the old hotkey keeps working.
+            if was_registered and old_hotkey is not None:
+                try:
+                    keyboard.add_hotkey(old_hotkey, self.toggle_wake)
+                except Exception:
+                    pass
+            raise RuntimeError(
+                f"Failed to register global hotkey '{new_hotkey}': {exc}. "
+                "The most common cause is a conflict with another "
+                "application's hotkey. Try choosing a different hotkey."
+            ) from exc
+
+        with self._lock:
+            self._hotkey = new_hotkey
+            self._registered = True
+
     def set_on_sleep(self, callback) -> None:
         """Set a callback fired whenever the state transitions to SLEEPING.
 

@@ -61,6 +61,8 @@ class HUD:
         self.answer_queue = queue.Queue()
         # Set by main.py to shut down background services on close.
         self.on_close = None
+        # Set by main.py (Step 11): opens the setup/settings window.
+        self.on_settings = None
 
         self.root = ctk.CTk()
 
@@ -377,7 +379,17 @@ class HUD:
     # Footer gear
     # ------------------------------------------------------------------ #
     def _on_gear(self) -> None:
-        messagebox.showinfo("Settings", "Settings wizard is a stub (Step 11).")
+        if self.on_settings is not None:
+            try:
+                self.on_settings()
+            except Exception:
+                log.exception("Settings handler failed")
+        else:
+            messagebox.showinfo("Settings", "Settings are not available.")
+
+    def set_hotkey_label(self, hotkey: str) -> None:
+        """Update the footer hotkey label (main thread only)."""
+        self._lbl_footer.configure(text=f"Hotkey: {hotkey}")
 
     # ------------------------------------------------------------------ #
     # Lifecycle

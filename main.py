@@ -14,21 +14,24 @@ Threading model (per the build guide ground rules):
 
 Startup order:
 
-1. Create the HUD first so any startup error can surface on it.
-2. Build the state machine, listener, recogniser, feedback and logger.
-3. Build the tool registry and LLM provider; wire the LLM processor into
+1. Load settings (hotkey, provider) from %APPDATA%/Jarvis/settings.json.
+2. Create the HUD first so any startup error can surface on it.
+3. Build the state machine, listener, recogniser, feedback and logger.
+4. Build the tool registry and LLM provider; wire the LLM processor into
    the listening loop.
-4. Wire callbacks (sleep/wake/error cues).
-5. Register the global hotkey (the ``keyboard`` library invokes
-   ``toggle_wake`` on its own thread; it only toggles the state machine
-   and puts events on the queue).
-6. Start the background services.
-7. Show the HUD and run ``mainloop()`` on the main thread.
+5. Wire callbacks (sleep/wake/error cues) and the setup wizard / settings
+   window (gear icon).
+6. Show the HUD and schedule a startup callback on the mainloop:
+   session mode runs a self-check, a first run shows the five-step wizard
+   (skippable), then the global hotkey is registered and the listening
+   loop starts.
+7. Run ``mainloop()`` on the main thread.
 
-Shutdown (window close): set the shutdown flag, unregister the hotkey,
-stop the listener and TTS threads, then destroy the window.
+Shutdown (window close): close the wizard, unregister the hotkey, stop
+the listener and TTS threads, then destroy the window.
 """
 
+import argparse
 import logging
 import queue
 
@@ -39,6 +42,7 @@ from core.listener import (
 from core.logger import Logger
 from core.recognizer import GoogleRecognizer
 from core.result_handler import ResultHandler
+from core.settings import SettingsStore
 from core.state_machine import StateMachine
 from core.feedback import Feedback
 from core.llm import GeminiProvider, NIMProvider, LLMProcessor
@@ -58,6 +62,7 @@ from core.tools.executor import Executor
 from core.tools.registry import Registry, Tool
 from core.tools.timers import timer_manager
 from ui.hud import HUD
+from ui.setup_wizard import SetupWizard
 
 import config
 
@@ -130,7 +135,7 @@ def _build_registry() -> Registry:
             "required": ["question"],
         },
         "voice_note": {
-            "properties": {"content": {"type": "str"}},
+            "properties": {},
             "required": [],
         },
         "media_control": {
@@ -164,7 +169,7 @@ def _build_registry() -> Registry:
         "set_reminder": "start a reminder that speaks a message after a number of minutes",
         "get_time_date": "tell the current time and date from the system clock",
         "answer": "answer a simple general-knowledge question in one or two sentences",
-        "voice_note": "record a spoken note and save it to the voice notes folder",
+        "voice_note": "record a spoken voice note from the microphone and save it as an MP3 audio file",
         "media_control": "control media playback: play, pause, next or previous track",
         "type_text": "type given text into Notepad (or Word) after asking the user first",
     }
@@ -212,12 +217,24 @@ def _build_registry() -> Registry:
     return registry
 
 
-def _build_llm_provider(registry: Registry):
-    """Build the LLM provider selected by config.LLM_PROVIDER."""
-    provider_name = getattr(config, "LLM_PROVIDER", "gemini")
-    if provider_name == "nim":
+def _build_llm_provider(registry: Registry, provider_name: str | None = None):
+    """Build the LLM provider for ``provider_name`` (default config)."""
+    name = provider_name or getattr(config, "LLM_PROVIDER", "gemini")
+    if name == "nim":
         return NIMProvider(registry=registry)
     return GeminiProvider(registry=registry)
+
+
+def _parse_args():
+    """Parse command line arguments (session mode for pilot testing)."""
+    parser = argparse.ArgumentParser(description="JARVIS voice assistant")
+    parser.add_argument(
+        "--session",
+        action="store_true",
+        help="Skip the setup wizard and run a quick self-check instead "
+             "(key works, mic works, hotkey registered).",
+    )
+    return parser.parse_args()
 
 
 class _LlmWithExecutor:
@@ -240,6 +257,10 @@ class _LlmWithExecutor:
         self._processor = processor
         self._executor = executor
         self._pending_plan: Plan | None = None  # plan awaiting confirmation
+
+    def set_provider(self, provider) -> None:
+        """Swap the LLM provider at runtime (settings change)."""
+        self._processor.set_provider(provider)
 
     def process(self, text: str) -> str | None:
         """Interpret text via the LLM, then authorize + execute the plan.
@@ -309,18 +330,26 @@ def main() -> None:
     )
     log = logging.getLogger(__name__)
 
+    args = _parse_args()
+    session_mode = args.session or getattr(config, "SESSION_MODE", False)
+
+    # Step 11: user settings (hotkey, provider) from %APPDATA%\Jarvis\settings.json.
+    settings_store = SettingsStore(config.SETTINGS_PATH)
+    settings = settings_store.load()
+
     # Shared thread-safe event queue: state machine publishes, HUD consumes.
     event_queue = queue.Queue()
 
     # 1. HUD first (main thread). Startup errors surface on the HUD.
     hud = HUD(event_queue)
+    hud.set_hotkey_label(settings.hotkey)
 
     # 2. State machine.
     sm = StateMachine(event_queue=event_queue, debounce_seconds=0.3)
 
-    # 3. Tool registry + LLM layer.
+    # 3. Tool registry + LLM layer (provider from settings).
     registry = _build_registry()
-    provider = _build_llm_provider(registry)
+    provider = _build_llm_provider(registry, settings.llm_provider)
 
     # 4. Services.
     logger = Logger(log_path=config.LOG_PATH)
@@ -354,7 +383,13 @@ def main() -> None:
         answer_queue=hud.answer_queue,
         state_machine=sm,
     )
-    llm_processor = _LlmWithExecutor(llm_processor, executor)
+    llm_with_executor = _LlmWithExecutor(llm_processor, executor)
+
+    # Step 11: live provider swap when the settings window changes it.
+    def _apply_provider(name: str) -> None:
+        new_provider = _build_llm_provider(registry, name)
+        llm_with_executor.set_provider(new_provider)
+        log.info("LLM provider switched to %s.", name)
 
     # Result handler maps recognition results -> HUD status messages.
     def publish(message) -> None:
@@ -371,7 +406,7 @@ def main() -> None:
         logger=logger,
         feedback=feedback,
         handler=handler,
-        llm_processor=llm_processor,
+        llm_processor=llm_with_executor,
     )
 
     # 6. Audio-cue callbacks wired to state-machine transitions.
@@ -379,25 +414,62 @@ def main() -> None:
     sm.set_on_wake(feedback.play_wake_cue)
     sm.set_on_error(feedback.play_error_cue)
 
-    # 7. HUD close handler — shutdown order.
+    # 7. Step 11: setup wizard / settings window (gear icon).
+    wizard = SetupWizard(
+        hud,
+        mic=mic,
+        feedback=feedback,
+        state_machine=sm,
+        settings_store=settings_store,
+        apply_provider=_apply_provider,
+    )
+
+    # 8. HUD close handler — shutdown order.
     def on_close() -> None:
+        wizard.close()
         sm.unregister_hotkey()
         loop.stop(timeout=5.0)
         feedback.stop()
 
     hud.on_close = on_close
+    hud.on_settings = wizard.open_settings
 
-    # 8. Register the global hotkey. The keyboard library invokes
-    #    sm.toggle_wake on its own thread; it only toggles the state
-    #    machine and publishes events to the queue (thread-safe).
-    sm.register_hotkey(config.DEFAULT_HOTKEY)
+    loop_started = False
 
-    # 9. Start background services. The feedback worker starts in its
-    #    constructor; the listening loop thread starts here.
-    loop.start()
+    # 9. Startup sequence, run on the main thread once the mainloop is up.
+    #    The wizard runs BEFORE the real hotkey is registered, so its
+    #    temporary hotkey test cannot conflict with the live one.
+    def _startup() -> None:
+        nonlocal loop_started
+        nonlocal settings
+        if loop_started:
+            return
+        if session_mode:
+            hotkey_ok = True
+            try:
+                sm.register_hotkey(settings.hotkey)
+            except RuntimeError as exc:
+                hotkey_ok = False
+                log.error("Hotkey registration failed: %s", exc)
+            results = wizard.session_self_check(hotkey_registered=hotkey_ok)
+            wizard.show_self_check(results)
+        else:
+            if wizard.is_first_run():
+                wizard.run_wizard()  # modal; skippable with a warning
+                # The wizard may have saved a new hotkey.
+                settings = settings_store.load()
+            try:
+                sm.register_hotkey(settings.hotkey)
+            except RuntimeError as exc:
+                log.error("Hotkey registration failed: %s", exc)
+                wizard.show_hotkey_registration_error(exc)
+        hud.set_hotkey_label(settings.hotkey)
+        loop.start()
+        loop_started = True
 
     # 10. Show the HUD and run the tkinter main loop on the main thread.
     hud.show()
+    hud.root.after(50, _startup)
     hud.run()
 
     log.info("JARVIS shut down cleanly.")

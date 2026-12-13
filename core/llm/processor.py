@@ -51,6 +51,14 @@ class LLMProcessor:
         # executing the steps.
         self.last_plan: Plan | None = None
 
+    def set_provider(self, provider) -> None:
+        """Replace the LLM provider at runtime (settings change).
+
+        The provider must expose the same ``interpret(text) -> Plan``
+        interface as the original (Gemini or NIM).
+        """
+        self._provider = provider
+
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------

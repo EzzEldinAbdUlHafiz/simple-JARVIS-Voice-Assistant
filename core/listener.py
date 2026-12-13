@@ -255,6 +255,43 @@ class MicrophoneSource(Listener):
         # --- Transcribe (latency measured here only) ---
         return self._recognizer.transcribe(audio)
 
+    def capture_audio(
+        self,
+        listen_timeout: float | None = None,
+        phrase_time_limit: float | None = None,
+    ) -> sr.AudioData | None:
+        """Capture one phrase as raw audio data, without transcribing it.
+
+        Used by the voice-note tool: the recording ends on a pause (or
+        at the phrase/time limit), and the raw PCM is encoded to MP3 by
+        the caller. Uses the same saved calibration and thresholds as
+        normal command capture.
+
+        Returns ``None`` if nothing was heard or the microphone failed;
+        the failure is logged, never raised.
+        """
+        sr_recognizer = self._sr_recognizer()
+        listen_timeout = (
+            listen_timeout if listen_timeout is not None else config.LISTEN_TIMEOUT
+        )
+        phrase_time_limit = (
+            phrase_time_limit
+            if phrase_time_limit is not None
+            else config.PHRASE_TIME_LIMIT
+        )
+        try:
+            with self._mic as source:
+                return sr_recognizer.listen(
+                    source,
+                    timeout=listen_timeout,
+                    phrase_time_limit=phrase_time_limit,
+                )
+        except sr.WaitTimeoutError:
+            return None
+        except Exception as exc:
+            log.warning("Audio capture failed: %s", exc)
+            return None
+
     def capture_confirmation(
         self,
         listen_timeout: float = 8.0,

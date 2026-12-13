@@ -10,5 +10,6 @@ pycaw
 comtypes
 screen-brightness-control
 google-generativeai
+lameenc
 requests
 pytest

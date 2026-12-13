@@ -85,6 +85,19 @@ _APPDATA = os.environ.get("APPDATA")
 APP_DATA_DIR = Path(_APPDATA) / "Jarvis" if _APPDATA else Path(__file__).resolve().parent.parent / "data"
 CALIBRATION_PATH = APP_DATA_DIR / "calibration.json"
 LOG_PATH = APP_DATA_DIR / "commands.jsonl"
+SETTINGS_PATH = APP_DATA_DIR / "settings.json"
+
+# --- Hotkey alternatives offered when the configured hotkey fails ---
+HOTKEY_ALTERNATIVES = [
+    "ctrl+alt+j",
+    "ctrl+shift+j",
+    "alt+shift+j",
+    "ctrl+alt+k",
+]
+
+# --- Session mode: skip the wizard and run a quick self-check ---
+# The --session command line argument overrides this.
+SESSION_MODE = False
 
 # --- Recognition result clamping ---
 MIC_ENERGY_MIN = 50

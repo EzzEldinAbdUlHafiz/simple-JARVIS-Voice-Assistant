@@ -103,3 +103,28 @@ def test_process_publishes_heard_to_hud() -> None:
     assert event.slot == "heard"
     assert event.text == "open chrome"
     assert event.kind == "info"
+
+
+# ---------------------------------------------------------------------------
+# Step 11: live provider swap through the main.py wrapper
+# ---------------------------------------------------------------------------
+
+def test_llm_wrapper_set_provider_delegates() -> None:
+    """_LlmWithExecutor.set_provider reaches the wrapped LLMProcessor."""
+    from main import _LlmWithExecutor
+
+    class _NewProvider:
+        pass
+
+    class _FakeProcessor:
+        def __init__(self):
+            self.provider = None
+
+        def set_provider(self, provider):
+            self.provider = provider
+
+    processor = _FakeProcessor()
+    wrapper = _LlmWithExecutor(processor, executor=None)
+    new_provider = _NewProvider()
+    wrapper.set_provider(new_provider)
+    assert processor.provider is new_provider
