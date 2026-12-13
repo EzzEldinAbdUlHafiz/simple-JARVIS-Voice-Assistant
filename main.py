@@ -42,7 +42,18 @@ from core.result_handler import ResultHandler
 from core.state_machine import StateMachine
 from core.feedback import Feedback
 from core.llm import GeminiProvider, NIMProvider, LLMProcessor
-from core.tools import apps, brightness, timers, volume, web
+from core.tools import (
+    answer,
+    apps,
+    brightness,
+    media,
+    notes,
+    timers,
+    time_date,
+    type_text,
+    volume,
+    web,
+)
 from core.tools.executor import Executor
 from core.tools.registry import Registry, Tool
 from core.tools.timers import timer_manager
@@ -120,7 +131,7 @@ def _build_registry() -> Registry:
         },
         "voice_note": {
             "properties": {"content": {"type": "str"}},
-            "required": ["content"],
+            "required": [],
         },
         "media_control": {
             "properties": {"action": {"type": "str"}},
@@ -139,7 +150,26 @@ def _build_registry() -> Registry:
 
         return handler
 
-    # Real handlers for Step 9 (priority) tools. Step 10 tools keep stubs.
+    # Tool descriptions for the LLM system prompt. Written with the words a
+    # user actually says, so the LLM maps commands like "exit notepad" or
+    # "quit chrome" to the right tool.
+    descriptions = {
+        "open_app": "open or launch an application by name (e.g. chrome, notepad, word, spotify)",
+        "close_app": "close, exit or quit an application by name (e.g. close notepad, exit chrome)",
+        "set_volume": "set the system volume to a percentage from 0 to 100",
+        "adjust_volume": "raise or lower the system volume by a percentage amount",
+        "set_brightness": "set the screen brightness to a percentage from 0 to 100",
+        "web_search": "search the web in the default browser for a query",
+        "set_timer": "start a countdown timer for a number of minutes or seconds",
+        "set_reminder": "start a reminder that speaks a message after a number of minutes",
+        "get_time_date": "tell the current time and date from the system clock",
+        "answer": "answer a simple general-knowledge question in one or two sentences",
+        "voice_note": "record a spoken note and save it to the voice notes folder",
+        "media_control": "control media playback: play, pause, next or previous track",
+        "type_text": "type given text into Notepad (or Word) after asking the user first",
+    }
+
+    # Real handlers for Step 9 (priority) tools.
     step9_handlers = {
         "open_app": apps.open_app,
         "close_app": apps.close_app,
@@ -151,10 +181,25 @@ def _build_registry() -> Registry:
         "set_reminder": timers.set_reminder_handler,
     }
 
+    # Real handlers for Step 10 (remaining) tools.
+    step10_handlers = {
+        "get_time_date": time_date.get_time_date,
+        "answer": answer.answer,
+        "voice_note": notes.voice_note,
+        "media_control": media.media_control,
+        "type_text": type_text.type_text,
+    }
+
     for name, tier in config.RISK_TABLE.items():
         schema = schemas.get(name, {"properties": {}, "required": []})
-        description = f"{name.replace('_', ' ')} tool"
-        handler = step9_handlers.get(name) or _stub_handler(name)
+        description = descriptions.get(
+            name, f"{name.replace('_', ' ')} tool"
+        )
+        handler = (
+            step10_handlers.get(name)
+            or step9_handlers.get(name)
+            or _stub_handler(name)
+        )
         registry.register(
             Tool(
                 name=name,
@@ -212,8 +257,12 @@ class _LlmWithExecutor:
 
         decision = self._executor.authorize(plan.steps)
         if decision == "proceed":
-            # Run the tools; the LLM's speech line is what the user hears.
-            self._executor.execute_steps(plan.steps)
+            # Run the tools; prefer actual tool results so system/LLM output
+            # (time, date, answers, notes) is spoken, falling back to the
+            # LLM's speech line when results are empty.
+            results = self._executor.execute_steps(plan.steps)
+            if results:
+                return "; ".join(results)
             return line
         if decision == self._executor.AWAITING:
             # Confirmation pending: question already spoken, HUD panel shown.
