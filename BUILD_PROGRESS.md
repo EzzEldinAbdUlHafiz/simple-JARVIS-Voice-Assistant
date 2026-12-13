@@ -653,6 +653,19 @@ deprecations and the `google.generativeai` end-of-support notice).
 - Colour of error status lines is driven by `MessageEvent.kind`, with a
   prefix-based classifier for final spoken lines.
 
+### Fixes applied during manual verification (2026-12-13)
+
+- **Startup crash in `main.py`:** the real `CrashReporter` was constructed with
+  `log=log`, but its parameter is `logger=`. `pytest` was green because no test
+  built the reporter with main's arguments, so `python main.py` raised
+  `TypeError` before the HUD appeared. Fixed the keyword and added
+  `test_main_starts_and_shuts_down_without_wiring_errors`, which runs the full
+  startup/shutdown wiring with a fake HUD, wizard and listening loop. Test count
+  went from 283 to **284**.
+- **Runbook:** `STEP12_MANUAL_TESTING.md` gained a copy/paste command section,
+  including optional venv activation (`.\.venv\Scripts\Activate.ps1`) and a
+  reset recipe.
+
 ### Known limitations
 
 - A microphone capture or LLM request already in flight is not aborted; its
