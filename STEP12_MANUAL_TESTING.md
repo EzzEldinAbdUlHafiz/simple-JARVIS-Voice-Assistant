@@ -39,6 +39,19 @@ Run everything from the project root in PowerShell:
 cd C:\Users\ezzel\OneDrive\Desktop\jarvis
 ```
 
+**Activation is optional.** Every command below calls
+`.\.venv\Scripts\python.exe` directly, and `run.bat` activates the venv itself.
+If you prefer an activated shell:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+# if PowerShell blocks scripts:
+# Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+With the venv activated you can use plain `python` and `pytest` instead of
+`.\.venv\Scripts\python.exe`.
+
 ### Pre-flight: automated baseline
 
 ```powershell
