@@ -8,9 +8,9 @@ yes/no word lists. This is the single source of truth for constants.
 DEFAULT_HOTKEY = "ctrl+alt+j"
 
 # --- Speech recognition settings ---
-PAUSE_THRESHOLD = 0.8          # seconds of silence to end a phrase
+PAUSE_THRESHOLD = 1.5          # seconds of silence to end a phrase
 PHRASE_TIME_LIMIT = 10.0       # maximum phrase length in seconds
-LISTEN_TIMEOUT = 5.0           # seconds to wait for a phrase start
+LISTEN_TIMEOUT = 10.0          # seconds to wait for a phrase start
 
 # --- LLM settings ---
 LLM_TIMEOUT = 15.0             # seconds per LLM request
