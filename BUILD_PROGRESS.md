@@ -11,9 +11,10 @@ Tracks progress through the 13-step build guide. Updated after each step is comp
   hardened launch scripts, and a clean-install verification in a fresh virtual
   environment.
 - **Post-guide (Windows exe):** ✅ COMPLETE — `dist\JARVIS.exe` builds via
-  PyInstaller, boots, and closes cleanly; see `PACKAGING.md`.
-- **Latest change:** Windows exe packaging (spec, build script, icon, frozen
-  notes path, HUD icon); see `PACKAGING.md` for build and verification details.
+  PyInstaller, boots, and closes cleanly; GitHub Release `v1.0.0` published
+  with the exe attached; see `PACKAGING.md`.
+- **Latest change:** GitHub Release v1.0.0 published with `JARVIS.exe`; see
+  `PACKAGING.md` for build, packaging, and release details.
 - **Tests:** `pytest -q` → **286 passed** (284 + 2 new packaging tests). GUI
   smoke test `tests/wizard_smoke.py` passes.
 - **Branch:** `dev`. Manual forced-failure checks are listed in
@@ -801,7 +802,8 @@ suite passed with them.
 ## Post-guide: Windows executable (.exe) ✅ COMPLETE
 
 **Date:** 2026-12-13  
-**Status:** `dist\JARVIS.exe` builds, boots and closes cleanly  
+**Status:** `dist\JARVIS.exe` builds, boots and closes cleanly; GitHub Release
+`v1.0.0` published with the exe attached  
 **Tool:** PyInstaller 6.16.0 (build-time only, `requirements-build.txt`)  
 **Docs:** `PACKAGING.md`
 
@@ -844,4 +846,7 @@ Windows desktop, microphone, audio devices or global keyboard hook.
 
 - Interactive exe checks with a real microphone and Gemini key (wizard, hotkey,
   one command per tool, voice note location) — checklist in `PACKAGING.md` §4.
-- GitHub Release upload of `dist\JARVIS.exe` (manual; steps in `PACKAGING.md` §5).
+
+### Completed
+
+- GitHub Release `v1.0.0` published with `dist\JARVIS.exe` attached.
