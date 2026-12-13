@@ -88,6 +88,7 @@ class StateMachine:
         self._hotkey: str | None = None
         self._registered: bool = False
         self._error_timer: threading.Timer | None = None
+        self._confirmation_timer: threading.Timer | None = None
         self._on_sleep: callable | None = None
         self._on_listening: callable | None = None
         self._on_wake: callable | None = None
@@ -95,6 +96,9 @@ class StateMachine:
         self._last_toggle: float = 0.0
         self._debounce = debounce_seconds
         self._wake_id: int = 0
+        # Confirmation state: None when idle, otherwise a dict with
+        # question, timeout, and a threading.Event to signal resolution.
+        self._confirmation: dict | None = None
 
     # ------------------------------------------------------------------
     # State transitions
@@ -117,6 +121,7 @@ class StateMachine:
             self.current = new_state
             if new_state == State.SLEEPING:
                 sleep_cb = self._on_sleep
+                self.clear_confirmation()
             if new_state == State.LISTENING:
                 self._wake_id += 1
                 wake_cb = self._on_listening
@@ -222,6 +227,78 @@ class StateMachine:
             self._error_timer = None
 
     # ------------------------------------------------------------------
+    # Confirmation state (async voice + button confirmation)
+    # ------------------------------------------------------------------
+
+    def set_confirmation(self, question: str, timeout: float) -> threading.Event:
+        """Set a pending confirmation and return an event that is set when
+        the confirmation is resolved (answered yes/no, timed out, or
+        cancelled).
+
+        Only one confirmation can be pending at a time. Calling this while
+        one is already pending replaces it.
+        """
+        resolve_event = threading.Event()
+        with self._lock:
+            self._cancel_confirmation_timer_locked()
+            self._confirmation = {
+                "question": question,
+                "timeout": timeout,
+                "resolve_event": resolve_event,
+                "answer": None,
+            }
+            self._confirmation_timer = threading.Timer(timeout, self._resolve_confirmation_locked, args=("no",))
+            self._confirmation_timer.daemon = True
+            self._confirmation_timer.start()
+        return resolve_event
+
+    def resolve_confirmation(self, answer: str) -> bool:
+        """Resolve a pending confirmation with ``"yes"`` or ``"no"``.
+
+        Returns True if a confirmation was pending and was resolved,
+        False if no confirmation was pending.
+        """
+        with self._lock:
+            if self._confirmation is None:
+                return False
+            return self._resolve_confirmation_locked(answer)
+
+    def _resolve_confirmation_locked(self, answer: str) -> bool:
+        """Caller must hold ``_lock``."""
+        if self._confirmation is None:
+            return False
+        self._confirmation["answer"] = answer
+        self._confirmation["resolve_event"].set()
+        self._cancel_confirmation_timer_locked()
+        self._confirmation = None
+        return True
+
+    def clear_confirmation(self) -> None:
+        """Clear any pending confirmation without resolving it (e.g. when
+        going to SLEEPING or on hotkey cancel)."""
+        with self._lock:
+            self._cancel_confirmation_timer_locked()
+            self._confirmation = None
+
+    def get_confirmation(self) -> dict | None:
+        """Return the pending confirmation dict, or None if idle."""
+        with self._lock:
+            if self._confirmation is None:
+                return None
+            return {
+                "question": self._confirmation["question"],
+                "timeout": self._confirmation["timeout"],
+                "resolve_event": self._confirmation["resolve_event"],
+                "answer": self._confirmation["answer"],
+            }
+
+    def _cancel_confirmation_timer_locked(self) -> None:
+        """Caller must hold ``_lock``."""
+        if self._confirmation_timer is not None:
+            self._confirmation_timer.cancel()
+            self._confirmation_timer = None
+
+    # ------------------------------------------------------------------
     # Hotkey (wake / sleep toggle)
     # ------------------------------------------------------------------
 
@@ -266,6 +343,7 @@ class StateMachine:
         wake_cue_cb = None
         if new_state == State.SLEEPING:
             sleep_cb = self._on_sleep
+            self.clear_confirmation()
         if new_state == State.LISTENING:
             self._wake_id += 1
             wake_cb = self._on_listening

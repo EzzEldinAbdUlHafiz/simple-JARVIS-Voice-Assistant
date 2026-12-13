@@ -42,6 +42,8 @@ def _is_type(value, expected_type: str) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
     if expected_type == "float":
         return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
     if expected_type == "bool":
         return isinstance(value, bool)
     if expected_type == "list":

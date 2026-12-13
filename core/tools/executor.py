@@ -5,16 +5,26 @@ governed by the fixed risk table. Safe tools run directly; confirm-tier
 tools (and plans with more than MAX_SAFE_STEPS steps) require user
 confirmation via voice or HUD buttons; blocked tools are refused.
 
+Confirmation is **asynchronous**: the executor sets a pending confirmation
+on the state machine, speaks the question, and returns ``"awaiting"``.
+The listening loop then captures a voice yes/no answer in LISTENING state
+and resolves the confirmation. This avoids blocking the listening loop's
+thread (which would freeze the app).
+
 The executor runs on the listening loop's background thread. It never
 touches the HUD directly — it only publishes events to the shared queue
 and calls feedback.speak(), both of which are thread-safe.
 
 Usage
 -----
-    decision = executor.authorize(plan.steps)   # "proceed" | "refuse"
+    decision = executor.authorize(plan.steps)   # "proceed" | "refuse" | "awaiting"
     if decision == "proceed":
         results = executor.execute_steps(plan.steps)
-        speak(plan.speech)                      # LLM's own speech line
+        speak(plan.speech)
+    elif decision == "awaiting":
+        # Confirmation pending; the listening loop will capture yes/no
+        # and call resolve_and_proceed() when answered.
+        pass
     else:
         speak(decision)                         # refusal message
 """
@@ -23,6 +33,7 @@ import logging
 
 import config
 from core.state_machine import ConfirmEvent, ConfirmClearedEvent
+from core.tools.apps import is_app_running
 from core.tools.confirm import ConfirmationWait, match_answer
 from core.tools.registry import Registry
 from core.tools.risk import get_tier
@@ -46,14 +57,13 @@ class Executor:
     answer_queue:
         The HUD's outgoing answer queue (yields "yes" / "no" /
         "cancelled" from button clicks).
-    voice_matcher:
-        Optional callable(text) -> "yes" | "no" | None for matching
-        spoken confirmation answers. Supplied by the listening loop when
-        it captures a voice response during confirmation.
+    state_machine:
+        The state machine, used to set/resolve pending confirmations.
     """
 
     REFUSE_BLOCKED = "I can't do that. That action is not allowed."
     REFUSE_CANCELLED = "Cancelled. I won't do that."
+    AWAITING = "awaiting"  # Confirmation pending; wait for voice/button answer.
 
     def __init__(
         self,
@@ -61,25 +71,25 @@ class Executor:
         feedback=None,
         publish=None,
         answer_queue=None,
-        voice_matcher=None,
+        state_machine=None,
     ) -> None:
         self._registry = registry
         self._feedback = feedback
         self._publish = publish
         self._answer_queue = answer_queue
-        self._voice_matcher = voice_matcher
+        self._sm = state_machine
 
     # ------------------------------------------------------------------
     # Authorization: risk tier + confirmation
     # ------------------------------------------------------------------
 
     def authorize(self, steps: list[dict]) -> str:
-        """Return "proceed" if the plan may run, or a refusal message.
+        """Return "proceed", "refuse", or "awaiting".
 
-        Checks the highest risk tier across all steps. Forces confirmation
-        for plans with more than MAX_SAFE_STEPS steps. For confirm tier,
-        runs the full confirmation flow (panel + spoken question + wait
-        for voice/button/timeout).
+        For confirm-tier plans, sets a pending confirmation on the state
+        machine, speaks the question, and returns ``"awaiting"``. The
+        listening loop captures a voice answer and calls
+        :meth:`resolve_and_proceed` when answered.
         """
         if not steps:
             # No action needed — just speak the LLM's reply.
@@ -99,9 +109,18 @@ class Executor:
             return self.REFUSE_BLOCKED
 
         if tier == "confirm":
+            # Pre-check: if a confirm-tier tool targets an app that isn't
+            # running, refuse immediately instead of asking for confirmation.
+            for step in steps:
+                tool_name = step.get("tool", "")
+                arguments = step.get("arguments", {})
+                if tool_name == "close_app":
+                    app_name = arguments.get("name", "")
+                    if app_name and not is_app_running(app_name):
+                        return f"{app_name} is not running."
             question = self._build_question(steps)
-            if not self._ask_confirmation(question):
-                return self.REFUSE_CANCELLED
+            self._ask_confirmation(question)
+            return self.AWAITING
 
         return "proceed"
 
@@ -127,12 +146,14 @@ class Executor:
         joined = ", ".join(tool_names[:-1]) + f" and {tool_names[-1]}"
         return f"Are you sure you want to {joined}?"
 
-    def _ask_confirmation(self, question: str) -> bool:
-        """Ask the user for confirmation; return True if they say yes.
+    def _ask_confirmation(self, question: str) -> None:
+        """Ask the user for confirmation — non-blocking.
 
-        Publishes ConfirmEvent (HUD panel), speaks the question, then waits
-        for the first answer from voice or buttons. Timeout counts as no.
-        Always clears the confirmation panel when done.
+        Publishes ConfirmEvent (HUD panel), speaks the question, and sets
+        a pending confirmation on the state machine with a timeout. The
+        listening loop captures a voice yes/no answer and resolves it via
+        :meth:`resolve_and_proceed`. HUD buttons can also resolve via
+        the answer queue (handled by the listening loop).
         """
         if self._publish is not None:
             try:
@@ -151,23 +172,58 @@ class Executor:
             except Exception:  # pragma: no cover - never crash
                 log.warning("Failed to speak confirmation question", exc_info=True)
 
-        if self._answer_queue is not None:
-            waiter = ConfirmationWait(
-                answer_queue=self._answer_queue,
-                match_answer=self._voice_matcher,
-                timeout=config.CONFIRM_DEFAULT_TIMEOUT,
-            )
-            answer = waiter.wait()
-        else:
-            answer = "timeout"
+        if self._sm is not None:
+            try:
+                self._sm.set_confirmation(question, config.CONFIRM_DEFAULT_TIMEOUT)
+            except Exception:  # pragma: no cover - never crash
+                log.warning("Failed to set pending confirmation", exc_info=True)
 
+    # ------------------------------------------------------------------
+    # Resolution: called by the listening loop after voice/button answer
+    # ------------------------------------------------------------------
+
+    def resolve_and_proceed(self, answer: str, steps: list[dict], speech_line: str) -> str | None:
+        """Resolve a pending confirmation and either proceed or refuse.
+
+        Called by the listening loop after it captures a voice yes/no
+        answer (or after HUD button click / timeout).
+
+        Parameters
+        ----------
+        answer:
+            ``"yes"`` or ``"no"``.
+        steps:
+            The plan steps to execute if answered yes.
+        speech_line:
+            The LLM's speech line to return if answered yes.
+
+        Returns
+        -------
+        str | None:
+            The speech line to speak if yes, or a refusal message if no.
+            ``None`` if no confirmation was pending.
+        """
+        if self._sm is None or not self._sm.resolve_confirmation(answer):
+            return None
+
+        # Publish ConfirmClearedEvent to hide the HUD panel.
         if self._publish is not None:
             try:
                 self._publish(ConfirmClearedEvent())
             except Exception:  # pragma: no cover - never crash
                 pass
 
-        return answer == "yes"
+        if answer == "yes":
+            log.info("Confirmation answered yes; executing %d step(s).", len(steps))
+            results = self.execute_steps(steps)
+            # Return the actual tool results so failures are spoken,
+            # not the LLM's pre-written confirmation question.
+            if results:
+                return "; ".join(results)
+            return speech_line
+        else:
+            log.info("Confirmation answered no; refusing.")
+            return self.REFUSE_CANCELLED
 
     # ------------------------------------------------------------------
     # Execution

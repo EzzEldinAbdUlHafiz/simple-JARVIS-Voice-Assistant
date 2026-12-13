@@ -9,6 +9,7 @@ shared event queue.
 """
 
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -19,7 +20,10 @@ import speech_recognition as sr
 
 import config
 from core.logger import Logger
-from core.state_machine import State, StateMachine
+from core.state_machine import State, StateMachine, ConfirmClearedEvent
+from core.tools.confirm import match_answer
+
+log = logging.getLogger(__name__)
 
 
 class ResultKind(Enum):
@@ -182,21 +186,40 @@ class MicrophoneSource(Listener):
     # Listener interface
     # ------------------------------------------------------------------
 
-    def get_command(self) -> CommandResult:
+    def get_command(
+        self,
+        listen_timeout: float | None = None,
+        phrase_time_limit: float | None = None,
+    ) -> CommandResult:
         """Capture one phrase from the mic and transcribe it.
+
+        Parameters
+        ----------
+        listen_timeout:
+            Seconds to wait for a phrase to start (defaults to config).
+        phrase_time_limit:
+            Maximum phrase length in seconds (defaults to config).
 
         Returns a typed :class:`CommandResult`. Never raises raw
         exceptions — every failure mode becomes a typed result kind.
         """
         sr_recognizer = self._sr_recognizer()
+        listen_timeout = (
+            listen_timeout if listen_timeout is not None else config.LISTEN_TIMEOUT
+        )
+        phrase_time_limit = (
+            phrase_time_limit
+            if phrase_time_limit is not None
+            else config.PHRASE_TIME_LIMIT
+        )
 
         # --- Capture audio (blocking, up to ~15 s total) ---
         try:
             with self._mic as source:
                 audio = sr_recognizer.listen(
                     source,
-                    timeout=config.LISTEN_TIMEOUT,
-                    phrase_time_limit=config.PHRASE_TIME_LIMIT,
+                    timeout=listen_timeout,
+                    phrase_time_limit=phrase_time_limit,
                 )
         except sr.WaitTimeoutError:
             # No phrase started within the listen timeout -> silence.
@@ -231,6 +254,41 @@ class MicrophoneSource(Listener):
 
         # --- Transcribe (latency measured here only) ---
         return self._recognizer.transcribe(audio)
+
+    def capture_confirmation(
+        self,
+        listen_timeout: float = 8.0,
+        phrase_time_limit: float = 10.0,
+    ) -> CommandResult:
+        """Capture a confirmation phrase with a lower sensitivity threshold.
+
+        Short words like "yes" and "no" are quieter than normal speech, so
+        the calibrated energy threshold may be too high to detect them.
+        This method temporarily lowers the threshold so confirmation answers
+        are reliably picked up, then restores the original threshold.
+
+        Parameters
+        ----------
+        listen_timeout:
+            Seconds to wait for a phrase to start.
+        phrase_time_limit:
+            Maximum phrase length in seconds.
+
+        Returns a typed :class:`CommandResult`. Never raises raw exceptions.
+        """
+        sr_recognizer = self._sr_recognizer()
+        original_threshold = sr_recognizer.energy_threshold
+        # Lower threshold significantly for short confirmation words ("yes", "no").
+        # Short words are quieter than normal speech, so we need higher sensitivity.
+        sr_recognizer.energy_threshold = max(100, int(original_threshold * 0.3))
+
+        try:
+            return self.get_command(
+                listen_timeout=listen_timeout,
+                phrase_time_limit=phrase_time_limit,
+            )
+        finally:
+            sr_recognizer.energy_threshold = original_threshold
 
 
 class ListeningLoop:
@@ -324,6 +382,16 @@ class ListeningLoop:
                 time.sleep(0.1)
                 continue
 
+            # If a confirmation is pending, capture a voice yes/no answer
+            # instead of a normal command. This keeps the loop running (no
+            # freeze) while waiting for the user's answer. The confirmation
+            # popup is already shown on the HUD and the question already
+            # spoken by the executor.
+            confirmation = self._sm.get_confirmation()
+            if confirmation is not None:
+                self._handle_confirmation_capture()
+                continue
+
             # Atomically move LISTENING -> PROCESSING. If the hotkey moved
             # us elsewhere first, skip this cycle.
             if not self._sm.transition_if(State.LISTENING, State.PROCESSING):
@@ -365,6 +433,92 @@ class ListeningLoop:
             # MIC_ERROR: back off 2 seconds so a dead mic doesn't hot-loop.
             if result.kind == ResultKind.MIC_ERROR:
                 time.sleep(2.0)
+
+    def _handle_confirmation_capture(self) -> None:
+        """Capture a voice yes/no answer for a pending confirmation.
+
+        Keeps listening until the user says "yes" or "no", or until the
+        confirmation timer expires (10 seconds). Silence does NOT count
+        as an answer — the confirmation stays open until the user speaks
+        or the timeout fires. The app never freezes during this; the loop
+        keeps running and the hotkey still works.
+
+        Resolves the confirmation via
+        :meth:`_LlmWithExecutor.continue_after_confirmation` and speaks
+        the resulting line (plan result or refusal).
+        """
+        confirmation = self._sm.get_confirmation()
+        if confirmation is None:
+            return
+        resolve_event = confirmation["resolve_event"]
+
+        # Tell the user Jarvis is listening for their voice answer, and
+        # play a listening cue so they know when to speak.
+        try:
+            self._queue.put(
+                MessageEvent(
+                    "Listening for yes or no...",
+                    slot="status",
+                    kind="info",
+                )
+            )
+        except Exception:  # pragma: no cover - never crash
+            pass
+
+        if self._feedback is not None:
+            try:
+                self._feedback.play_wake_cue()
+            except Exception:  # pragma: no cover - never crash
+                log.warning("Failed to play confirmation listening cue", exc_info=True)
+
+        # Give the wake cue a moment to finish so its audio isn't picked up
+        # by the microphone when we start listening.
+        time.sleep(1.0)
+
+        # Keep capturing until the user answers yes/no or the timer expires.
+        answer: str | None = None
+        while not resolve_event.is_set() and answer is None:
+            # Race rule: if the hotkey slept the app during capture, discard.
+            if self._sm.get_state() == State.SLEEPING:
+                self._sm.clear_confirmation()
+                return
+
+            result = self._mic.capture_confirmation(listen_timeout=4.0, phrase_time_limit=6.0)
+
+            if result.kind == ResultKind.SPEECH:
+                log.info("Confirmation capture heard: %s", result.text)
+                matched = match_answer(result.text)
+                if matched == "yes":
+                    answer = "yes"
+                    # Don't resolve here — resolve_and_proceed() handles it.
+                    # Just break the loop so we can proceed.
+                elif matched == "no":
+                    answer = "no"
+                # Unclear speech -> keep listening; silence -> keep listening.
+
+        # If the timer expired without a voice answer, treat as no.
+        if answer is None:
+            answer = "no"
+
+        # Resolve the confirmation and get the line to speak.
+        line: str | None = None
+        if self._llm_processor is not None:
+            try:
+                line = self._llm_processor.continue_after_confirmation(answer)
+            except Exception:  # pragma: no cover - never crash
+                log.exception("Failed to continue after confirmation")
+
+        # Hide the HUD confirmation panel.
+        try:
+            self._queue.put(ConfirmClearedEvent())
+        except Exception:  # pragma: no cover - never crash
+            pass
+
+        if line is not None:
+            # Speak the result (plan execution result or refusal).
+            if self._sm.transition_if(State.LISTENING, State.SPEAKING):
+                self._feedback.speak(line)
+        # If line is None, stay in LISTENING.
 
     def _handle_result(self, result: CommandResult):
         """Publish and log a recognition result.
@@ -439,3 +593,21 @@ class ListeningLoop:
             self._queue.put(event)
         except Exception:
             pass  # Queue should never block, but stay safe.
+
+    # ------------------------------------------------------------------
+    # Voice confirmation capture
+    # ------------------------------------------------------------------
+
+    def capture_voice_confirmation(self) -> str | None:
+        """Capture one short phrase for confirmation yes/no matching.
+
+        Used during the confirmation flow so the user can answer "yes" or
+        "no" by voice instead of only clicking HUD buttons. Uses generous
+        timeouts and a lower energy threshold so short words like "yes" and
+        "no" are reliably detected.
+        Returns the recognised text, or None if nothing usable was heard.
+        """
+        result = self._mic.capture_confirmation(listen_timeout=8.0, phrase_time_limit=10.0)
+        if result.kind == ResultKind.SPEECH:
+            return result.text
+        return None

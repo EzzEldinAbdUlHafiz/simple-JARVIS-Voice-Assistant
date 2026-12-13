@@ -42,8 +42,10 @@ from core.result_handler import ResultHandler
 from core.state_machine import StateMachine
 from core.feedback import Feedback
 from core.llm import GeminiProvider, NIMProvider, LLMProcessor
+from core.tools import apps, brightness, timers, volume, web
 from core.tools.executor import Executor
 from core.tools.registry import Registry, Tool
+from core.tools.timers import timer_manager
 from ui.hud import HUD
 
 import config
@@ -86,12 +88,24 @@ def _build_registry() -> Registry:
             "required": ["query"],
         },
         "set_timer": {
-            "properties": {"minutes": {"type": "int"}},
-            "required": ["minutes"],
+            "properties": {
+                "minutes": {
+                    "type": "number",
+                    "description": "Timer length in minutes. Fractions allowed (e.g. 0.5 = 30 seconds).",
+                },
+                "seconds": {
+                    "type": "number",
+                    "description": "Timer length in seconds (alternative to minutes, e.g. 10 for ten seconds).",
+                },
+            },
+            "required": [],
         },
         "set_reminder": {
             "properties": {
-                "minutes": {"type": "int"},
+                "minutes": {
+                    "type": "number",
+                    "description": "Reminder length in minutes. Fractions allowed (e.g. 0.5 = 30 seconds).",
+                },
                 "message": {"type": "str"},
             },
             "required": ["minutes", "message"],
@@ -120,20 +134,33 @@ def _build_registry() -> Registry:
 
     def _stub_handler(tool_name: str):
         def handler(arguments: dict) -> str:
-            """Stub tool handler — replaced in Steps 8–10."""
+            """Stub tool handler — real implementation added in Step 10."""
             return f"Stub: {tool_name} with {arguments}"
 
         return handler
 
+    # Real handlers for Step 9 (priority) tools. Step 10 tools keep stubs.
+    step9_handlers = {
+        "open_app": apps.open_app,
+        "close_app": apps.close_app,
+        "set_volume": volume.set_volume,
+        "adjust_volume": volume.adjust_volume,
+        "set_brightness": brightness.set_brightness,
+        "web_search": web.web_search,
+        "set_timer": timers.set_timer_handler,
+        "set_reminder": timers.set_reminder_handler,
+    }
+
     for name, tier in config.RISK_TABLE.items():
         schema = schemas.get(name, {"properties": {}, "required": []})
         description = f"{name.replace('_', ' ')} tool"
+        handler = step9_handlers.get(name) or _stub_handler(name)
         registry.register(
             Tool(
                 name=name,
                 schema=schema,
                 description=description,
-                handler=_stub_handler(name),
+                handler=handler,
             )
         )
 
@@ -156,14 +183,25 @@ class _LlmWithExecutor:
     buttons, 10s timeout), blocked is refused. The LLM's own ``speech``
     line is spoken for safe/confirmed plans; refusal messages are spoken
     for blocked/cancelled plans.
+
+    Confirmation is asynchronous: ``authorize()`` returns ``"awaiting"``
+    when a confirm-tier plan needs user go/no-go. The confirmation
+    question is spoken by the executor and the HUD panel is shown. The
+    listening loop then captures a voice yes/no answer and calls
+    :meth:`continue_after_confirmation` to proceed or refuse.
     """
 
     def __init__(self, processor: LLMProcessor, executor: Executor) -> None:
         self._processor = processor
         self._executor = executor
+        self._pending_plan: Plan | None = None  # plan awaiting confirmation
 
     def process(self, text: str) -> str | None:
-        """Interpret text via the LLM, then authorize + execute the plan."""
+        """Interpret text via the LLM, then authorize + execute the plan.
+
+        Returns the line to speak, or None if nothing should be spoken
+        (e.g. confirmation is pending — the question was already spoken).
+        """
         line = self._processor.process(text)
         if line is None:
             return None
@@ -177,8 +215,41 @@ class _LlmWithExecutor:
             # Run the tools; the LLM's speech line is what the user hears.
             self._executor.execute_steps(plan.steps)
             return line
+        if decision == self._executor.AWAITING:
+            # Confirmation pending: question already spoken, HUD panel shown.
+            # Store the plan so the listening loop can continue after the
+            # user answers yes/no by voice or button.
+            self._pending_plan = plan
+            return None
         # Refusal (blocked or cancelled): speak the refusal message.
         return decision
+
+    def continue_after_confirmation(self, answer: str) -> str | None:
+        """Continue a plan after the user answers a confirmation.
+
+        Called by the listening loop when it captures a voice yes/no
+        answer (or after HUD button click / timeout resolves the
+        confirmation).
+
+        Parameters
+        ----------
+        answer:
+            ``"yes"`` or ``"no"``.
+
+        Returns
+        -------
+        str | None:
+            The speech line to speak (plan result or refusal), or None
+            if no confirmation was pending.
+        """
+        plan = self._pending_plan
+        if plan is None:
+            return None
+        self._pending_plan = None
+
+        steps = plan.steps
+        speech_line = plan.speech
+        return self._executor.resolve_and_proceed(answer, steps, speech_line)
 
 
 def main() -> None:
@@ -208,6 +279,12 @@ def main() -> None:
     mic = MicrophoneSource(recognizer)
     feedback = Feedback(logger=logger)
 
+    # Step 9: wire the timer manager so timers can speak and publish HUD alerts.
+    timer_manager.configure(
+        feedback=feedback,
+        publish=lambda event: event_queue.put(event),
+    )
+
     # LLM processor: interprets recognised speech, validates plans, and
     # returns the line to speak. Publishes HUD messages on the event queue.
     llm_processor = LLMProcessor(
@@ -219,11 +296,14 @@ def main() -> None:
 
     # Step 8: tool executor with risk-tier gating and confirmation.
     # Wraps the LLM processor so plans are authorized before execution.
+    # Confirmation is asynchronous: the executor sets a pending confirmation
+    # on the state machine and the listening loop captures voice yes/no.
     executor = Executor(
         registry=registry,
         feedback=feedback,
         publish=lambda event: event_queue.put(event),
         answer_queue=hud.answer_queue,
+        state_machine=sm,
     )
     llm_processor = _LlmWithExecutor(llm_processor, executor)
 

@@ -2,6 +2,8 @@
 
 import queue
 
+from core.state_machine import StateMachine
+from core.tools import apps
 from core.tools.confirm import ConfirmationWait, match_answer
 from core.tools.executor import Executor
 from core.llm.base import Plan
@@ -134,7 +136,7 @@ def _make_registry() -> Registry:
     return registry
 
 
-def _make_executor(registry, answer_queue=None):
+def _make_executor(registry, answer_queue=None, state_machine=None):
     """Executor with stubbed feedback and publish."""
     feedback = type("F", (), {"speak": lambda self, text: None})()
     published = []
@@ -147,6 +149,7 @@ def _make_executor(registry, answer_queue=None):
         feedback=feedback,
         publish=publish,
         answer_queue=answer_queue,
+        state_machine=state_machine,
     ), published
 
 
@@ -167,63 +170,96 @@ def test_executor_blocked_tool_refused():
 
 
 def test_executor_confirm_tool_button_yes():
-    """A confirm tool proceeds when the answer queue yields 'yes'."""
+    """A confirm tool proceeds when confirmed with 'yes'."""
     registry = _make_registry()
-    q = queue.Queue()
-    q.put("yes")
-    executor, _ = _make_executor(registry, answer_queue=q)
+    sm = StateMachine()
+    executor, _ = _make_executor(registry, state_machine=sm)
     steps = [{"tool": "close_app", "arguments": {"name": "notepad"}}]
-    assert executor.authorize(steps) == "proceed"
+    # Pre-check: is_app_running must return True for confirm to proceed.
+    import core.tools.executor
+
+    core.tools.executor.is_app_running = lambda name: True
+    # authorize() returns 'awaiting' — confirmation is pending
+    assert executor.authorize(steps) == executor.AWAITING
+    # Resolving with 'yes' proceeds and returns the tool result
+    result = executor.resolve_and_proceed("yes", steps, "Closed notepad.")
+    assert result == "Closed notepad"
 
 
 def test_executor_confirm_tool_button_no():
-    """A confirm tool is refused when the answer queue yields 'no'."""
+    """A confirm tool is refused when confirmed with 'no'."""
     registry = _make_registry()
-    q = queue.Queue()
-    q.put("no")
-    executor, _ = _make_executor(registry, answer_queue=q)
+    sm = StateMachine()
+    executor, _ = _make_executor(registry, state_machine=sm)
     steps = [{"tool": "close_app", "arguments": {"name": "notepad"}}]
-    assert executor.authorize(steps) == Executor.REFUSE_CANCELLED
+    import core.tools.executor
+
+    core.tools.executor.is_app_running = lambda name: True
+    assert executor.authorize(steps) == executor.AWAITING
+    result = executor.resolve_and_proceed("no", steps, "Closed notepad.")
+    assert result == Executor.REFUSE_CANCELLED
 
 
 def test_executor_confirm_tool_timeout_is_no():
     """A confirm tool times out and is refused."""
     registry = _make_registry()
-    q = queue.Queue()  # empty
-    executor, _ = _make_executor(registry, answer_queue=q)
+    sm = StateMachine()
+    executor, _ = _make_executor(registry, state_machine=sm)
     steps = [{"tool": "close_app", "arguments": {"name": "notepad"}}]
-    result = executor.authorize(steps)
+    import core.tools.executor
+
+    core.tools.executor.is_app_running = lambda name: True
+    assert executor.authorize(steps) == executor.AWAITING
+    result = executor.resolve_and_proceed("no", steps, "Closed notepad.")
     assert result == Executor.REFUSE_CANCELLED
+
+
+def test_executor_confirm_app_not_running_refuses_without_confirmation():
+    """A confirm tool targeting a non-running app refuses immediately,
+    without showing a confirmation popup."""
+    registry = _make_registry()
+    sm = StateMachine()
+    executor, _ = _make_executor(registry, state_machine=sm)
+    steps = [{"tool": "close_app", "arguments": {"name": "notepad"}}]
+    # is_app_running returns False → app not running → refuse directly
+    import core.tools.executor
+
+    core.tools.executor.is_app_running = lambda name: False
+    result = executor.authorize(steps)
+    assert result == "notepad is not running."
 
 
 def test_executor_plan_over_max_steps_forces_confirm():
     """A plan with more than MAX_SAFE_STEPS steps is force-confirmed."""
     registry = _make_registry()
-    q = queue.Queue()
-    q.put("yes")
-    executor, _ = _make_executor(registry, answer_queue=q)
+    sm = StateMachine()
+    executor, _ = _make_executor(registry, state_machine=sm)
     # 4 safe steps, but over MAX_SAFE_STEPS (3) → confirm required
+    # web_search is not registered, so execution stops at that step
     steps = [
         {"tool": "open_app", "arguments": {"name": "chrome"}},
         {"tool": "web_search", "arguments": {"query": "x"}},
         {"tool": "set_volume", "arguments": {"percentage": 50}},
         {"tool": "get_time_date", "arguments": {}},
     ]
-    assert executor.authorize(steps) == "proceed"
+    assert executor.authorize(steps) == executor.AWAITING
+    result = executor.resolve_and_proceed("yes", steps, "Done.")
+    assert result == "Opened chrome; Refused: unknown tool web_search."
 
 
 def test_executor_plan_over_max_steps_timeout_refused():
     """Force-confirmed plan times out → refused."""
     registry = _make_registry()
-    q = queue.Queue()  # empty
-    executor, _ = _make_executor(registry, answer_queue=q)
+    sm = StateMachine()
+    executor, _ = _make_executor(registry, state_machine=sm)
     steps = [
         {"tool": "open_app", "arguments": {"name": "chrome"}},
         {"tool": "set_volume", "arguments": {"percentage": 50}},
         {"tool": "get_time_date", "arguments": {}},
         {"tool": "web_search", "arguments": {"query": "x"}},
     ]
-    result = executor.authorize(steps)
+    assert executor.authorize(steps) == executor.AWAITING
+    result = executor.resolve_and_proceed("no", steps, "Done.")
     assert result == Executor.REFUSE_CANCELLED
 
 

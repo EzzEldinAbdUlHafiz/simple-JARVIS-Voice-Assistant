@@ -389,4 +389,60 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 
 ---
 
-## Steps 9–13 ⬜ NOT STARTED
+## Step 9: Priority Tools ✅ COMPLETE
+
+**Date:** 2026-12-13  
+**Status:** All "Done when" checkpoints passed  
+**Python version:** 3.12.10 (in venv)  
+**Environment:** Windows 10/11, virtual environment activated
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `core/tools/apps.py` | `open_app` (safe) maps friendly names → executables (chrome, word, notepad, calculator, spotify). Focuses existing window if app already open; launches via `subprocess` if not. `close_app` (confirm) closes via `pywinauto`. `is_app_running()` checks if a window is open before confirmation. |
+| `core/tools/volume.py` | `set_volume` / `adjust_volume` using `pycaw` `EndpointVolume`, percentage clamped 0–100 |
+| `core/tools/brightness.py` | `set_brightness` using `screen-brightness-control`, clamped 0–100, graceful message if unsupported |
+| `core/tools/web.py` | `web_search` — opens default browser with URL-encoded Google search query |
+| `core/tools/timers.py` | `TimerManager` singleton: `set_timer` / `set_reminder` background timers that speak + publish a HUD `MessageEvent` when done; supports several concurrent timers and cancelling |
+| `main.py` | `_build_registry()` registers real handlers for the 8 Step 9 tools; timer schema uses `"type": "number"` so fractional minutes (e.g. 0.5 = 30s) are accepted |
+
+### Fixes applied during Step 9
+
+- **Timer seconds:** Schema accepts both `minutes` and `seconds` fields. Handler converts seconds to minutes (e.g. 10 seconds → 0.166 minutes). Display shows clean output ("10 seconds" not "0.166 minutes"). `validation.py` `_is_type()` handles `"type": "number"`.
+- **`open_app` existing window:** Before launching, checks if the app is already running via pywinauto and brings it to the front instead of opening a duplicate. Uses `shutil.which()` for reliable executable detection (no false "Opened" for nonexistent apps).
+- **`close_app` noisy tracebacks:** Suppresses pywinauto stderr during connection attempts; returns clean error string when no matching window found.
+- **Volume:** Uses `AudioUtilities.GetSpeakers().EndpointVolume` instead of the non-existent `.Activate()` method.
+- **Hearing quality:** `PAUSE_THRESHOLD` 0.8 → 1.5s, `LISTEN_TIMEOUT` 5.0 → 10.0s so phrases aren't cut off and users have more time to start speaking.
+- **Voice confirmation (async):** Rewrote from synchronous blocking capture to async confirmation spanning multiple loop cycles:
+  - StateMachine gained `set_confirmation()` / `resolve_confirmation()` / `clear_confirmation()` / `get_confirmation()` with auto-timeout timer.
+  - Executor `authorize()` returns `"awaiting"` instead of blocking; sets pending confirmation, speaks question, shows HUD panel.
+  - Listening loop captures voice yes/no in LISTENING state using lower energy threshold (30% of calibrated, min 100), wake cue + 1s delay before listening (so cue audio isn't picked up), 4s listen timeout + 6s phrase limit.
+  - Silence does NOT count as answer — loop keeps listening until user says yes/no or 10s timer fires.
+  - HUD Yes/No buttons work alongside voice. App never freezes — loop keeps running, hotkey works during confirmation.
+- **Confirmation result reporting:** `resolve_and_proceed()` returns actual tool execution results (e.g. "Closed notepad." or "Error: could not close Word (no matching window).") instead of the LLM's pre-written speech line ("Closing Word.").
+- **Pre-check before confirmation:** Executor calls `is_app_running()` before asking for confirmation. If the target app isn't running, authorization returns refusal directly (e.g. "notepad is not running.") without showing the confirmation popup.
+
+### Checkpoints verified
+
+- [x] `open_app` / `close_app` / `set_volume` / `adjust_volume` / `set_brightness` / `web_search` / `set_timer` / `set_reminder` handlers replace stubs and return status strings (never raise)
+- [x] Percentages clamped to 0–100; missing/invalid inputs produce refusal/error strings
+- [x] Timers run on daemon threads, speak + HUD alert on fire, support multiple concurrent + cancelling; accepts both minutes and seconds (e.g. "set a timer for 10 seconds")
+- [x] Executor risk flow still gates each tool per `RISK_TABLE` (close_app = confirm, others = safe)
+- [x] Voice confirmation is async: popup shows on HUD, Jarvis speaks the question, loop captures voice yes/no in LISTENING state; silence waits for 10s timeout; HUD buttons work alongside voice; app never freezes
+- [x] Pre-check: confirm-tier tool targeting non-running app refuses immediately without confirmation popup
+- [x] Confirmation results report actual tool execution output, not LLM speech line
+- [x] `pytest` → **166 passed** (141 from Steps 1–8 + 25 new Step 9 tests), no regressions
+
+### Deviations from brief (all deliberate)
+
+- `close_app` uses `pywinauto` `connect(title_re=...)` with focus fallback, since a friendly name alone isn't a reliable process identifier.
+- Timer cancellation isn't yet exposed as a voice command (no `cancel_timer` tool in the registry); the `TimerManager.cancel_timer()` API exists for testing and a future voice mapping.
+
+### Future work (not in Step 9 scope)
+
+- **Conversation memory / context:** The system is stateless — each command is processed independently with no memory of previous turns. When a user says "set the volume" and Jarvis asks "to what percent", the follow-up "50%" is treated as a new command with no memory that volume was being discussed. Adding conversation memory would require tracking pending context across turns — a larger feature beyond Step 9 scope.
+
+---
+
+## Steps 10–13 ⬜ NOT STARTED
