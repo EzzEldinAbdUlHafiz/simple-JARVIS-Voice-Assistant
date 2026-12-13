@@ -110,22 +110,25 @@ resolution.
 
 ---
 
-## 5. Publishing a GitHub Release
+## 5. GitHub Release v1.0.0 — Published
 
-The exe is too large for a normal git commit (84 MB) — ship it as a **release
-asset** instead:
+The exe (84 MB) is shipped as a GitHub Release asset rather than a git commit
+(`build\` and `dist\` are git-ignored).
 
-1. Commit the source changes (`jarvis.spec`, `build_exe.bat`,
+**Release:** `v1.0.0` — published on the project's GitHub **Releases** page
+with `dist\JARVIS.exe` attached. Users download `JARVIS.exe` from there
+directly.
+
+### How it was published
+
+1. Committed the source changes (`jarvis.spec`, `build_exe.bat`,
    `requirements-build.txt`, `packaging/make_icon.py`, `assets/jarvis.ico`,
-   docs, the two code changes and tests). `build\` and `dist\` are git-ignored.
-2. Tag the release:
-   ```powershell
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
-3. On GitHub: **Releases → Draft a new release → choose the tag**, add release
-   notes, then drag `dist\JARVIS.exe` into the attachment box and publish.
-4. Users download `JARVIS.exe` from the release page directly.
+   docs, the two code changes and tests).
+2. Tagged `v1.0.0` and pushed it.
+3. Created the GitHub Release from the tag, added release notes, and attached
+   `dist\JARVIS.exe`.
+
+To publish a future release, repeat: tag → push → draft release → attach exe.
 
 ### SmartScreen / antivirus notice
 

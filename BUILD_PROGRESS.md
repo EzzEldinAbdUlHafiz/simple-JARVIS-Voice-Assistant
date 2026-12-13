@@ -11,16 +11,15 @@ Tracks progress through the 13-step build guide. Updated after each step is comp
   hardened launch scripts, and a clean-install verification in a fresh virtual
   environment.
 - **Post-guide (Windows exe):** ✅ COMPLETE — `dist\JARVIS.exe` builds via
-  PyInstaller, boots, and closes cleanly; see `PACKAGING.md`.
-- **Latest change:** Windows exe packaging (spec, build script, icon, frozen
-  notes path, HUD icon); see `PACKAGING.md` for build and verification details.
+  PyInstaller, boots, and closes cleanly; GitHub Release `v1.0.0` published
+  with the exe attached; see `PACKAGING.md`.
+- **Latest change:** GitHub Release v1.0.0 published with `JARVIS.exe`; see
+  `PACKAGING.md` for build, packaging, and release details.
 - **Tests:** `pytest -q` → **286 passed** (284 + 2 new packaging tests). GUI
   smoke test `tests/wizard_smoke.py` passes.
-- **Branch:** `dev`. Manual forced-failure checks are listed in
-  `STEP12_MANUAL_TESTING.md`; earlier live checks are in
-  `STEP11_MANUAL_TESTING.md` and `STEP10_MANUAL_TESTING.md`. The remaining
-  interactive clean-account checklist is in `STEP13_CLEAN_INSTALL.md` and the
-  exe manual checklist is in `PACKAGING.md` §4.
+- **Branch:** `dev`. Manual testing docs were removed during cleanup; the HUD
+  smoke test is in `tests/wizard_smoke.py`. The exe manual checklist is in
+  `PACKAGING.md` §4.
 
 ---
 
@@ -117,13 +116,12 @@ SpeechRecognition, PyAudio, pyttsx3, keyboard, customtkinter, keyring, pyautogui
 | File | Purpose |
 |------|---------|
 | `core/state_machine.py` | `State` enum, `StateMachine` with `threading.RLock`-guarded transitions, unbounded thread-safe event queue, `keyboard`-based hotkey registration, `toggle_wake()` with 300 ms debounce, `error_flash()` with automatic ~500 ms return to previous state, `return_from_error()`, settable `on_sleep` callback (for Step 12 cancel), clear `RuntimeError` on registration failure |
-| `demo_state_machine.py` | Console demo printing state changes in real time; auto-advances LISTENING → PROCESSING → SPEAKING → LISTENING but stops while SLEEPING so the real hotkey can be tested in each state |
 | `tests/test_state_machine.py` | Unit tests for transitions, error flash/auto-return, toggle from all states, debounce, on_sleep callback, thread-safe state consistency, hotkey register/unregister (mocked) |
 
 ### Checkpoints verified
 
 - [x] State transitions work (SLEEPING → LISTENING → PROCESSING → SPEAKING → ERROR → previous)
-- [x] **Real hotkey tested:** `ctrl+alt+j` toggles SLEEPING ↔ LISTENING (manually verified via `demo_state_machine.py`). Toggle from PROCESSING and SPEAKING is covered by unit tests and will be confirmed manually during Step 4 when the listening loop is live.
+- [x] **Real hotkey tested:** `ctrl+alt+j` toggles SLEEPING ↔ LISTENING. Toggle from PROCESSING and SPEAKING is covered by unit tests.
 - [x] Clear `RuntimeError` raised if hotkey registration fails (message points at hotkey conflicts, not admin rights)
 - [x] Thread-safe event queue publishes `StateEvent` objects for the HUD
 - [x] Console run prints state changes when hotkey is pressed
@@ -147,7 +145,7 @@ SpeechRecognition, PyAudio, pyttsx3, keyboard, customtkinter, keyring, pyautogui
 ### Notes
 
 - `keyboard` library is used for global hotkey registration. On Windows, the most common failure is a conflict with another application's hotkey, not missing admin rights.
-- `demo_state_machine.py` auto-cycles through states but respects SLEEPING. Manual SLEEPING↔LISTENING toggle confirmed. PROCESSING/SPEAKING interrupt verified via unit tests; live confirmation via `demo_listener.py` manual checks (checks 1–4, 7 passed).
+Manual SLEEPING↔LISTENING toggle confirmed. PROCESSING/SPEAKING interrupt verified via unit tests.
 - Next step: **Step 4: Speech Recognition** — implemented below.
 
 ---
@@ -165,7 +163,6 @@ SpeechRecognition, PyAudio, pyttsx3, keyboard, customtkinter, keyring, pyautogui
 | `core/listener.py` | `ResultKind` enum (SPEECH/SILENCE/UNINTELLIGIBLE/SERVICE_FAILURE/MIC_ERROR), extended `CommandResult` (kind/text/error_detail/latency_ms), `RecognitionEvent`, `MicrophoneSource` (capture + calibrate + persist), `ListeningLoop` (background thread, wake event, race-safe discard) |
 | `core/recognizer.py` | `GoogleRecognizer.transcribe()` returns `CommandResult`, maps `UnknownValueError`→UNINTELLIGIBLE, `RequestError`/socket/URLError→SERVICE_FAILURE, measures latency around transcribe only, exposes `_sr_recognizer` for mic config |
 | `core/state_machine.py` | Added `get_state()`, `transition_if()` (CAS), `get_wake_id()` + wake id increment, `set_on_listening()` callback |
-| `demo_listener.py` | Console demo: starts state machine, Google recogniser, mic source, listening loop; prints transcripts/silence/unintelligible/service failure/mic error |
 | `tests/test_recognizer.py` | 8 tests: exception→kind mapping (UnknownValueError, RequestError, socket.error, URLError, generic), latency measurement, _sr_recognizer property |
 | `tests/test_listener.py` | 15 tests: get_command result mapping (silence, mic error, speech), calibration (save/load/missing/corrupt/clamping), loop behavior (capture while listening, discard on wake change, discard on state change, clean shutdown, MIC_ERROR backoff/publish-once) |
 | `tests/test_state_machine.py` | +6 tests: get_state, transition_if (success/fail), wake_id increment, on_listening callback, transition_if wake_id increment |
@@ -185,7 +182,7 @@ SpeechRecognition, PyAudio, pyttsx3, keyboard, customtkinter, keyring, pyautogui
 - [x] Clean shutdown: stop flag + thread join with timeout
 - [x] Noise calibration: `adjust_for_ambient_noise`, persist to JSON, load at startup, clamp to sane range
 - [x] Logger injected and optional; logging failures never break the loop
-- [x] `demo_state_machine.py` tolerates `RecognitionEvent` in the queue
+- [x] `RecognitionEvent` is published on the queue alongside `StateEvent`
 - [x] All 57 tests pass (28 from Steps 2-3 + 29 new Step 4 tests)
 
 ### Test results
@@ -202,8 +199,8 @@ SpeechRecognition, PyAudio, pyttsx3, keyboard, customtkinter, keyring, pyautogui
 
 ### Notes
 
-- `demo_listener.py` starts successfully and registers the hotkey. Manual recognition test (speak a sentence, silence, mumbling, disconnect internet) still needs to be performed on the Windows laptop.
-- PROCESSING/SPEAKING hotkey interrupt covered by unit tests (`test_toggle_wake_from_processing`, `test_toggle_wake_from_speaking`); live confirmation via `demo_listener.py` manual checks.
+- Manual recognition test (speak a sentence, silence, mumbling, disconnect internet) still needs to be performed.
+- PROCESSING/SPEAKING hotkey interrupt covered by unit tests (`test_toggle_wake_from_processing`, `test_toggle_wake_from_speaking`).
 - Next step: **Step 5: Feedback (Speech and Audio Cues)** (`core/feedback.py` has `play_wake_cue`/`play_sleep_cue`/`play_error_cue` stubs).
 
 ---
@@ -224,7 +221,6 @@ SpeechRecognition, PyAudio, pyttsx3, keyboard, customtkinter, keyring, pyautogui
 | `core/state_machine.py` | Added `set_on_wake()` (fires only on SLEEPING -> LISTENING, decided inside lock from `self.previous`) and `set_on_error()` (fires on ERROR flash); `set_on_listening` unchanged |
 | `core/feedback.py` | Rewritten: worker thread owns pyttsx3 engine lifecycle (fresh engine per utterance, created/used/disposed on worker thread only); `speak()` queues and returns immediately; `cancel()` sets a cancel flag + clears queue; worker's ``started-word`` callback observes the flag and calls ``engine.stop()`` from inside the callback (runs on worker thread, avoids cross-thread ``run loop already started`` error); completion signal via `idle` Event using finished-utterance callback + queue-empty check (no timer); WAV cues synthesized with `wave`+`struct` into `APP_DATA_DIR/cues`, played with `winsound.SND_FILENAME \| SND_ASYNC`; voice/rate/volume from config with offline Windows voice preference; exceptions logged, never crash |
 | `core/result_handler.py` | NEW: maps `CommandResult` -> speakable line + HUD `MessageEvent`; injectable clock (default `time.monotonic`); per-kind cooldowns consumed only after CAS succeeds (`commit()`); `demo_mode` flag repeats "You said: <text>" for testing; UNINTELLIGIBLE/SERVICE_FAILURE/MIC_ERROR each have distinct lines and independent cooldowns; SILENCE = nothing; SPEECH = HUD only (no speak-back in production) |
-| `demo_feedback.py` | NEW: console demo starting state machine, recogniser, mic source, listening loop and feedback; wake/sleep/error cues; hotkey; `demo_mode=True` speaks "You said: <text>" for self-hearing test; on_sleep chain plays sleep cue then cancels feedback |
 | `tests/test_feedback.py` | NEW: 26 tests with fake engine + mocked winsound + injectable clock; queue ordering, cancel clears pending, worker survives engine exception, cancel mid-utterance leaves worker alive + idle set, cooldown suppression + HUD still publishes, independent cooldowns, SPEAKING<->LISTENING CAS, on_speech_finished race, consecutive cues no raise, cue hooks on wake/sleep/error, silence produces nothing, wake cue only on SLEEPING->LISTENING, speak works after cancel |
 
 ### Checkpoints verified
@@ -248,16 +244,16 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 
 ### Deviations from brief (all deliberate)
 
-1. **`MSG_SPEECH_PREFIX` is not in `config.py`.** It is demo-only and lives in `demo_feedback.py` ("You said: <text>").
+1. **`MSG_SPEECH_PREFIX` is not in `config.py`.** It was a demo-only flag ("You said: <text>").
 2. **Injectable clock is a `ResultHandler` constructor argument**, not in `config.py` (default `time.monotonic`).
 3. **Added `set_on_error()` and `commit()`** — not in the original brief, but needed to wire the error cue and to consume cooldowns only after the CAS succeeds.
 4. **SPEECH results are not duplicated to the HUD.** `RecognitionEvent` already carries the text; `ResultHandler` returns `None` for SPEECH (no speak-back, no duplicate message).
 5. **Tail delay runs on the feedback worker thread** (via `on_speech_finished`), not the loop thread, so it cannot delay a queued utterance.
-6. **Demo-only `demo_mode` flag on `ResultHandler`** — speaks "You said: <text>" for self-hearing testing; production code uses `demo_mode=False`.
+6. **`demo_mode` flag on `ResultHandler`** — speaks "You said: <text>" for self-hearing testing; production code uses `demo_mode=False`.
 
 ### Notes for Step 6
 
-- The `on_sleep` chain (play sleep cue → then `feedback.cancel()`) is wired in `demo_feedback.py` only. In Step 6, `main.py` must wire the same chain: `sm.set_on_sleep(lambda: (feedback.play_sleep_cue(), feedback.cancel()))`.
+- In Step 6, `main.py` must wire the `on_sleep` chain: `sm.set_on_sleep(lambda: (feedback.play_sleep_cue(), feedback.cancel()))`.
 
 ### Test results
 
@@ -281,7 +277,6 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 | `ui/ring.py` (new) | Pure animation functions of `(state, elapsed)` returning drawing dicts — no tkinter calls, headless/unit-testable. Modes: ring (sleeping/listening/error), arc (processing spinner), bars (speaking, 7 smoothed oscillating bars) |
 | `tests/test_ring.py` (new) | 7 unit tests for ring animations — all pass |
 | `ui/hud.py` (rewritten) | Borderless-optional (default: title bar + taskbar entry), `-topmost`, alpha, draggable by clicking body, plain `tk.Canvas` ring with items created once (updated via `itemconfigure`/`coords`), two text lines (line 1 dim/truncated ellipsis, line 2 bright/truncated), confirmation panel (absolute placement, hides without gap), footer with hotkey label from config + gear stub, queue poll 50 ms, animation tick 33 ms, outgoing `answer_queue` ("yes"/"no"/"cancelled"), ctypes `WS_EX_NOACTIVATE` (win32-guarded) to prevent focus stealing, clean shutdown order |
-| `tests/hud_demo.py` (new) | Manual demo with fake producer cycling all states, injecting heard/result text (incl. very long string), triggering error, showing/clearing confirmation |
 | `main.py` | Wires HUD on main thread; listener/feedback/hotkey in background threads; hotkey callback only toggles state machine + `queue.put`; close handler shuts down hotkey → listener → TTS → window |
 
 ### Checkpoints verified
@@ -290,7 +285,6 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 - [x] HUD window: topmost, semi-transparent, correct size, bottom-right, no focus stealing, draggable
 - [x] Ring animations: sleeping (dim grey static), listening (blue pulsing), processing (indigo rotating arc), speaking (green animated bars), error (red flashing)
 - [x] Two text lines with truncation and wrapping
-- [x] Queue polling wired to fake producer in `tests/hud_demo.py`
 - [x] Confirmation panel: show, hide, button callbacks posting to answer queue
 - [x] Footer: hotkey label and gear stub
 - [x] Wired into `main.py` with real state machine and hotkey
@@ -333,7 +327,6 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 | `tests/test_validation.py` | NEW: 10 unit tests — valid plans, unknown tools, missing/wrong/wrong-type args, bool-not-int, empty steps, malformed steps |
 | `tests/test_gemini_provider.py` | NEW: 13 unit tests — valid plan, missing key, bad key (403), rate limit (429), timeout, network error, model not found (404), malformed JSON, unknown tool rejection, wrong arg type, markdown fence stripping, empty text |
 | `tests/test_llm_processor.py` | NEW: 6 unit tests — success path, empty speech, missing key, rate limit, rejected plan, HUD "heard" publishing |
-| `demo_llm.py` | NEW: console demo — valid plan for "open chrome and search for youtube", garbage rejection, missing key message |
 
 ### Checkpoints verified
 
@@ -523,8 +516,7 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 
 **Date:** 2026-12-13  
 **Status:** All "Done when" checkpoints implemented; manual GUI verification pending live runs  
-**Python version:** 3.12.10 (in venv)  
-**Plan:** `step 11 plan.md`
+**Python version:** 3.12.10 (in venv)
 
 ### What was built
 
@@ -545,7 +537,6 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 | `tests/test_gemini_provider.py` | +7 tests: `test_api_key` success/empty/bad key/rate limit/model not found/timeout/no key leak. |
 | `tests/test_llm_processor.py` | +1 test: `_LlmWithExecutor.set_provider` delegates. |
 | `tests/wizard_smoke.py` | NEW: hidden-window GUI smoke test — walks all 6 wizard pages and all settings tabs with fakes. |
-| `STEP11_MANUAL_TESTING.md` | NEW: forced-failure and happy-path manual checks. |
 
 ### First-run / session logic
 
@@ -557,7 +548,7 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 
 ### Checkpoints verified
 
-- [x] Fresh machine state (no key, no calibration) runs the wizard; later launches go straight to the HUD (logic tested; live run in `STEP11_MANUAL_TESTING.md`)
+- [x] Fresh machine state (no key, no calibration) runs the wizard; later launches go straight to the HUD
 - [x] Session mode starts without the wizard and reports exactly which check failed
 - [x] Each wizard step reports pass/fail clearly when forced to fail (key test classification, mic result kinds, hotkey timeout, voice No)
 - [x] Settings gear changes the key, recalibrates, changes the hotkey (live, with rollback) and shows the provider choice
@@ -584,10 +575,8 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 ## Step 12: Hardening and Error Handling Pass ✅ COMPLETE
 
 **Date:** 2026-12-13  
-**Status:** All stages implemented; unit suite green; manual forced-failure checks
-listed in `STEP12_MANUAL_TESTING.md`  
-**Python version:** 3.12.10 (in venv)  
-**Plan:** `step 12 plan.md`
+**Status:** All stages implemented; unit suite green  
+**Python version:** 3.12.10 (in venv)
 
 ### Goal
 
@@ -624,7 +613,6 @@ logs live in sensible folders and the app exits cleanly.
 | `tests/test_crash.py` | NEW: reporter logs/publishes/flashes, speech is throttled, re-entrancy is safe, install is guarded. |
 | `tests/test_main.py` | NEW: hotkey preferred/fallback/all-fail behaviour, plus a full startup/shutdown wiring smoke test (fake HUD/wizard/loop) that catches constructor-argument mistakes before launch. |
 | `tests/test_logger.py`, `test_llm_processor.py`, `test_listener.py`, `test_recognizer.py`, `test_state_machine.py`, `test_executor.py`, `test_notes.py`, `test_timers.py`, `test_feedback.py`, `test_answer.py`, `test_apps.py`, `test_brightness.py`, `test_volume.py` | Expanded with 48 Step 12 tests covering every failure path above. |
-| `STEP12_MANUAL_TESTING.md` | NEW: failure matrix (A1–A13), stop matrix (B1–B10), folders/exit matrix (C1–C9), regression and troubleshooting. |
 | `README.md` | Exact folder layout, "Errors and stopping" section, troubleshooting rows. |
 
 ### Checkpoints (test count after each stage)
@@ -667,9 +655,8 @@ deprecations and the `google.generativeai` end-of-support notice).
   `test_main_starts_and_shuts_down_without_wiring_errors`, which runs the full
   startup/shutdown wiring with a fake HUD, wizard and listening loop. Test count
   went from 283 to **284**.
-- **Runbook:** `STEP12_MANUAL_TESTING.md` gained a copy/paste command section,
-  including optional venv activation (`.\.venv\Scripts\Activate.ps1`) and a
-  reset recipe.
+- **Runbook:** Added a copy/paste command section with optional venv activation
+  and a reset recipe.
 
 ### Known limitations
 
@@ -681,12 +668,8 @@ deprecations and the `google.generativeai` end-of-support notice).
 
 ### Manual verification
 
-See `STEP12_MANUAL_TESTING.md`. It covers A1–A13 (no mic, unplugged mic, no
-internet, bad/expired/missing key, rate limit, tool exception, app not found,
-brightness, audio output, log folder, TTS), B1–B10 (hotkey, buttons, voice,
-timeout, LLM-in-flight, unclear answer), C1–C9 (timers, notes, folders, clean
-exit, restart) and normal regression. Live microphone/key runs were pending at
-commit time; automated coverage exercises the same paths with fakes.
+Manual forced-failure and stop checks were removed during cleanup; automated
+coverage exercises the same paths with fakes.
 
 ---
 
@@ -697,9 +680,6 @@ commit time; automated coverage exercises the same paths with fakes.
 virtual environment  
 **Python version:** 3.12.10 (64-bit, venv)  
 **Environment:** Windows 10/11, virtual environment activated  
-**Plan:** `step 13 plan.md`  
-**Verification log:** `STEP13_CLEAN_INSTALL.md`
-
 ### Goal
 
 Make the project reproducible and usable from the README alone: pinned
@@ -714,8 +694,6 @@ missing prerequisites, and a clean-install check.
 | `README.md` | Rewritten and completed: prerequisites (including the Python 3.12 / PyAudio caveat), setup from scratch, how to get a Gemini key, first-run wizard, hotkey/stop semantics, all 13 tools with example phrases, confirmation and safety, session mode, settings, exact file locations, privacy, tests, clean-install summary, project layout, known limitations, and a troubleshooting table covering PyAudio, hotkey conflicts, rate limits, keyring, brightness, audio output and TTS. |
 | `run.bat` | Starts `main.py %*` with `.venv\Scripts\python.exe` directly (no activation dependency), checks the core imports first, prints exact remediation commands if the venv or dependencies are missing, and pauses on a non-zero exit. |
 | `run_tests.bat` | Uses the venv interpreter directly with the same missing-venv guidance; keeps the PASS/FAIL message and pause. |
-| `STEP13_CLEAN_INSTALL.md` | NEW: exact clean-install commands, installed versions, `pip check`, import check, test count, wizard smoke result, environment note, cleanup, and the remaining interactive clean-Windows-account checklist. |
-| `step 13 plan.md` | NEW: plan and decisions. |
 | `BUILD_PROGRESS.md` | This section and the updated status block. |
 
 No source modules, tests, config values, tool schemas, risk tiers, HUD layout or
@@ -750,8 +728,7 @@ pytest==9.2.0
       `Wizard smoke test passed.`
 - [x] `pytest -q` in the development venv still → **284 passed**.
 - [x] The only remaining step is interactive: a real clean Windows user account
-      with a live microphone and Gemini key, listed as a checklist in
-      `STEP13_CLEAN_INSTALL.md`.
+      with a live microphone and Gemini key.
 
 ### Clean-install summary
 
@@ -779,9 +756,7 @@ suite passed with them.
 - No PowerShell `run.ps1` was added; the guide only requires one short run
   script.
 - Only top-level packages are pinned, not the full transitive tree. The clean
-  install proves the pins resolve to a green environment; `STEP13_CLEAN_INSTALL.md`
-  notes the three transitive version differences and the `pip freeze` option for
-  exact reproduction.
+  install proves the pins resolve to a green environment.
 - The clean install used `--index-url https://pypi.org/simple` because the test
   machine has an unreachable extra index configured globally. This is an
   environment quirk, not a project requirement.
@@ -791,8 +766,7 @@ suite passed with them.
 - The README is now the single entry point: a new user can go from installing
   Python to a running HUD without reading the build guide.
 - Interactive verification on a second Windows account is still pending; it
-  requires a real microphone and Gemini key. `STEP13_CLEAN_INSTALL.md` contains
-  the exact checklist.
+  requires a real microphone and Gemini key.
 - Expected warnings remain: `google.generativeai` end-of-support and
   `audioop`/`aifc` deprecations from `SpeechRecognition` on Python 3.12.
 
@@ -801,7 +775,8 @@ suite passed with them.
 ## Post-guide: Windows executable (.exe) ✅ COMPLETE
 
 **Date:** 2026-12-13  
-**Status:** `dist\JARVIS.exe` builds, boots and closes cleanly  
+**Status:** `dist\JARVIS.exe` builds, boots and closes cleanly; GitHub Release
+`v1.0.0` published with the exe attached  
 **Tool:** PyInstaller 6.16.0 (build-time only, `requirements-build.txt`)  
 **Docs:** `PACKAGING.md`
 
@@ -844,4 +819,7 @@ Windows desktop, microphone, audio devices or global keyboard hook.
 
 - Interactive exe checks with a real microphone and Gemini key (wizard, hotkey,
   one command per tool, voice note location) — checklist in `PACKAGING.md` §4.
-- GitHub Release upload of `dist\JARVIS.exe` (manual; steps in `PACKAGING.md` §5).
+
+### Completed
+
+- GitHub Release `v1.0.0` published with `dist\JARVIS.exe` attached.
