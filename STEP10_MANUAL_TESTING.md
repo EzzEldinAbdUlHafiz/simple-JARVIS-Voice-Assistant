@@ -50,16 +50,15 @@
 - "Make a voice note."
 
 **Expected behavior (interactive)**
-1. Jarvis says it's ready to record (confirmation popup does NOT appear; this is safe tier).
+1. Jarvis records from the microphone (confirmation popup does NOT appear; this is safe tier).
 2. Speak your note content, e.g. *"Remember to buy milk and eggs."*
-3. Finish by saying the word **"stop"** or just pause.
+3. **Pause** when finished — the recording ends on silence (or at the phrase/time limit).
 4. Jarvis confirms: *"Saved your voice note."*
-5. The note is saved as a timestamped file under `%APPDATA%\Jarvis\notes\` (e.g. `20261213_153000_remember_to_buy_milk.txt`).
+5. The note is saved as a timestamped **MP3 audio file** in the project `voice notes/` folder (e.g. `voice_note_20261213_153000.mp3`). You can play it back in any media player — nothing is transcribed and no text file is written.
 
 **Edge cases to try**
 - Say nothing / stay silent → Jarvis says: *"I didn't hear anything. Your note was not saved."*
-- Mumble / unintelligible → Jarvis says: *"I couldn't make that out. Your note was not saved."*
-- Say only the word "stop" → Jarvis says: *"Your note was empty. Nothing was saved."*
+- Microphone unavailable → Jarvis says: *"Error: I couldn't record your note (...)."*
 
 ---
 
@@ -114,7 +113,7 @@ Run these one at a time, waking Jarvis before each:
 |---|-----|--------|
 | 1 | "What time is it?" | Time + date spoken |
 | 2 | "What is 2 plus 2?" | Short answer spoken |
-| 3 | "Take a voice note." → speak content → "stop" | Note saved, confirmation spoken |
+| 3 | "Take a voice note." → speak content → pause | MP3 saved in `voice notes/`, confirmation spoken |
 | 4 | "Play music." | Media key pressed, confirmation spoken |
 | 5 | "Type hello world." → answer "yes" | "hello world" appears in Notepad |
 | 6 | "Type hello again." → answer "no" (or silence) | "Cancelled. I won't do that." |
@@ -131,7 +130,7 @@ Run these one at a time, waking Jarvis before each:
 | "I couldn't work that out" | LLM rejected the plan | Rephrase the command; check internet connection |
 | Confirmation popup never appears for type_text | `type_text` not registered as confirm | Verify `RISK_TABLE` in `config.py` has `"type_text": "confirm"` |
 | Text doesn't appear in Notepad | Focus delay too short / wrong window | Notepad must be the focused target; increase `_TYPE_DELAY_SECONDS` if needed |
-| Notes folder not created | Permissions on `%APPDATA%` | The app creates `AppData\Jarvis\notes\` automatically; check folder exists |
+| Notes folder not created | Project folder is read-only | The app creates the project `voice notes/` folder automatically; check write permissions |
 
 ---
 

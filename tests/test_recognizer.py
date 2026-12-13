@@ -105,3 +105,11 @@ def test_sr_recognizer_property_exposes_underlying() -> None:
     """_sr_recognizer property returns the underlying speech_recognition.Recognizer."""
     reg = GoogleRecognizer()
     assert isinstance(reg._sr_recognizer, sr.Recognizer)
+
+
+def test_operation_timeout_is_configured() -> None:
+    """A recognition request cannot hang forever on a dead network."""
+    import config
+
+    reg = GoogleRecognizer()
+    assert reg._recognizer.operation_timeout == config.RECOGNITION_TIMEOUT

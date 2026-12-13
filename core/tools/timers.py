@@ -60,15 +60,21 @@ class TimerManager:
         self._next_id = 1
         self._feedback = None
         self._publish = None
+        self._state_machine = None
 
     # ------------------------------------------------------------------
     # Wiring (called once from main.py)
     # ------------------------------------------------------------------
 
-    def configure(self, feedback=None, publish=None) -> None:
-        """Inject the feedback engine and event publisher used on timer fire."""
+    def configure(self, feedback=None, publish=None, state_machine=None) -> None:
+        """Inject the feedback engine, event publisher and state machine.
+
+        The state machine lets a firing timer enter SPEAKING while Jarvis is
+        LISTENING, so the alert is not transcribed by the microphone.
+        """
         self._feedback = feedback
         self._publish = publish
+        self._state_machine = state_machine
 
     # ------------------------------------------------------------------
     # Public API
@@ -158,20 +164,70 @@ class TimerManager:
         self._fire(record)
 
     def _fire(self, record: _TimerRecord) -> None:
-        """Speak the reminder and publish a HUD alert."""
+        """Publish a HUD alert and speak the reminder safely.
+
+        If Jarvis is LISTENING, the alert moves it through SPEAKING first
+        so the microphone cannot transcribe its own announcement. While
+        SLEEPING the mic is closed, and while PROCESSING/SPEAKING it is
+        not capturing, so a plain utterance is safe there too.
+        """
         text = record.message
-        if self._feedback is not None:
-            try:
-                self._feedback.speak(text)
-            except Exception:  # pragma: no cover - never crash
-                log.exception("Timer speak failed")
+
         if self._publish is not None:
             try:
                 from core.listener import MessageEvent
                 self._publish(MessageEvent(text, slot="status", kind="info"))
             except Exception:  # pragma: no cover - never crash
                 log.exception("Timer publish failed")
+
+        if self._feedback is None or not getattr(self._feedback, "available", True):
+            log.info("Timer fired (voice unavailable): %s", text)
+            return
+
+        if self._state_machine is not None:
+            try:
+                from core.state_machine import State
+
+                state = self._state_machine.get_state()
+                if state == State.LISTENING:
+                    if self._state_machine.transition_if(
+                        State.LISTENING, State.SPEAKING
+                    ):
+                        try:
+                            self._feedback.speak(text)
+                        except Exception:  # pragma: no cover - never crash
+                            log.exception("Timer speak failed")
+                            self._state_machine.transition_if(
+                                State.SPEAKING, State.LISTENING
+                            )
+                        log.info("Timer fired: %s", text)
+                        return
+                elif state == State.SLEEPING:
+                    try:
+                        self._feedback.speak(text)
+                    except Exception:  # pragma: no cover - never crash
+                        log.exception("Timer speak failed")
+                    log.info("Timer fired: %s", text)
+                    return
+                # PROCESSING / SPEAKING / ERROR: mic is not capturing.
+            except Exception:  # pragma: no cover - never crash
+                log.exception("Timer state check failed")
+
+        try:
+            self._feedback.speak(text)
+        except Exception:  # pragma: no cover - never crash
+            log.exception("Timer speak failed")
         log.info("Timer fired: %s", text)
+
+    def shutdown(self) -> None:
+        """Cancel all running timers (used on app exit). Never raises."""
+        try:
+            with self._lock:
+                for record in self._timers.values():
+                    record.cancelled = True
+                self._timers.clear()
+        except Exception:  # pragma: no cover - defensive
+            log.exception("Timer shutdown failed")
 
 
 # Module-level singleton wired from main.py.

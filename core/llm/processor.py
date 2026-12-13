@@ -51,6 +51,14 @@ class LLMProcessor:
         # executing the steps.
         self.last_plan: Plan | None = None
 
+    def set_provider(self, provider) -> None:
+        """Replace the LLM provider at runtime (settings change).
+
+        The provider must expose the same ``interpret(text) -> Plan``
+        interface as the original (Gemini or NIM).
+        """
+        self._provider = provider
+
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------
@@ -66,15 +74,32 @@ class LLMProcessor:
         Never raises: every failure mode is caught and converted to a
         spoken message.
         """
+        # Never let the previous cycle's plan leak into this one. If this
+        # call fails, the executor must not re-run the last command.
+        self.last_plan = None
+
         try:
             plan = self._provider.interpret(text)
         except LLMError as exc:
             self._log(text, "", [], "", "llm_error", 0, exc.spoken_message)
             self._publish_status(exc.spoken_message)
             return exc.spoken_message
+        except Exception as exc:
+            # A provider bug must not kill the listening thread.
+            log.exception("LLM provider raised an unexpected error: %s", exc)
+            self._log(text, "", [], "", "llm_error", 0, config.MSG_LLM_INVALID_RESPONSE)
+            self._publish_status(config.MSG_LLM_INVALID_RESPONSE)
+            return config.MSG_LLM_INVALID_RESPONSE
 
-        # Validate the plan against the tool registry.
-        result = validate_plan(plan, self._registry)
+        # Validate the plan against the tool registry. A malformed plan
+        # object (or a bug in validation) counts as an invalid response.
+        try:
+            result = validate_plan(plan, self._registry)
+        except Exception as exc:
+            log.exception("Plan validation raised: %s", exc)
+            self._publish_status(config.MSG_LLM_INVALID_RESPONSE)
+            return config.MSG_LLM_INVALID_RESPONSE
+
         if not result.valid:
             log.warning("LLM plan rejected: %s", result.reason)
             self._log(

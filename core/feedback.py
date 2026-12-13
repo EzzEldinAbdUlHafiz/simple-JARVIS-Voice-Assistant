@@ -69,6 +69,10 @@ class Feedback:
     they enqueue commands and return immediately.
     """
 
+    # False means "no voice output": the listening loop must not enter
+    # SPEAKING for this feedback object.
+    available = True
+
     def __init__(self, logger=None, engine_factory=None):
         self._logger = logger
         self._engine_factory = engine_factory or pyttsx3.init
@@ -137,9 +141,18 @@ class Feedback:
                 break
 
     def stop(self):
-        """Shut down the worker thread."""
+        """Shut down the worker thread.
+
+        Cancels queued/in-flight speech first so closing the window does
+        not wait for a long utterance, then joins the worker with a bound.
+        """
+        try:
+            self.cancel()
+        except Exception:  # pragma: no cover - defensive
+            pass
         self._queue.put(None)
-        self._thread.join(timeout=5.0)
+        if self._thread.is_alive():
+            self._thread.join(timeout=5.0)
 
     # ------------------------------------------------------------------
     # Callbacks (wired by the result handler)
@@ -289,3 +302,40 @@ class Feedback:
             config.SLEEP_CUE_DUR,
             config.ERROR_CUE_DUR,
         )
+
+
+class NullFeedback:
+    """No-op speech sink used when the TTS engine cannot be created.
+
+    The app must still start and listen. ``available = False`` tells the
+    listening loop not to enter SPEAKING, since no worker would ever fire
+    the completion callback.
+    """
+
+    available = False
+
+    def __init__(self) -> None:
+        self.idle = threading.Event()
+        self.idle.set()
+        self.on_speech_finished = None
+
+    def speak(self, text):
+        pass
+
+    def cancel(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def play_wake_cue(self):
+        pass
+
+    def play_sleep_cue(self):
+        pass
+
+    def play_error_cue(self):
+        pass
+
+    def cue_duration(self):
+        return 0.0

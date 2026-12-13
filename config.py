@@ -52,6 +52,21 @@ SPEAKING_TAIL_DELAY = 0.25        # seconds after speech ends before re-entering
 MSG_UNINTELLIGIBLE = "I didn't catch that."
 MSG_SERVICE_FAILURE = "I can't reach the speech service. Check your connection."
 MSG_MIC_ERROR = "I can't access the microphone."
+
+# --- Hardening: timeouts, backoffs and crash reporting ---
+RECOGNITION_TIMEOUT = 10.0      # seconds for one Google recognition request
+MIC_ERROR_BACKOFF = 2.0         # seconds between capture retries after a mic error
+LOOP_ERROR_BACKOFF = 1.0        # seconds after an unexpected loop exception
+CRASH_SPEAK_COOLDOWN = 30.0     # minimum seconds between spoken crash notices
+
+# --- Additional spoken messages (Step 12 hardening) ---
+MSG_CONFIRM_TIMEOUT = "No answer, so I cancelled it."
+MSG_INTERNAL_ERROR = "Something went wrong, but I'm still running."
+MSG_AUDIO_UNAVAILABLE = "I can't find an audio output device."
+MSG_BRIGHTNESS_UNSUPPORTED = "I can't control the brightness on this display."
+MSG_TOOL_FAILED = "Something went wrong while doing that."
+MSG_TTS_UNAVAILABLE = "Voice output is unavailable."
+MSG_HOTKEY_FALLBACK = "That hotkey is taken. I'm using {hotkey} instead."
 # --- Yes / No word lists (direction matching, not exact words) ---
 YES_WORDS = {"yes", "yeah", "yep", "okay", "sure", "go ahead", "do it", "please do"}
 NO_WORDS = {"no", "nope", "cancel", "stop", "don't", "never mind"}
@@ -85,6 +100,19 @@ _APPDATA = os.environ.get("APPDATA")
 APP_DATA_DIR = Path(_APPDATA) / "Jarvis" if _APPDATA else Path(__file__).resolve().parent.parent / "data"
 CALIBRATION_PATH = APP_DATA_DIR / "calibration.json"
 LOG_PATH = APP_DATA_DIR / "commands.jsonl"
+SETTINGS_PATH = APP_DATA_DIR / "settings.json"
+
+# --- Hotkey alternatives offered when the configured hotkey fails ---
+HOTKEY_ALTERNATIVES = [
+    "ctrl+alt+j",
+    "ctrl+shift+j",
+    "alt+shift+j",
+    "ctrl+alt+k",
+]
+
+# --- Session mode: skip the wizard and run a quick self-check ---
+# The --session command line argument overrides this.
+SESSION_MODE = False
 
 # --- Recognition result clamping ---
 MIC_ENERGY_MIN = 50

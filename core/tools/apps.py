@@ -82,18 +82,20 @@ def open_app(arguments: dict) -> str:
 
     try:
         # If the app is already running, focus its existing window instead of
-        # launching a duplicate. Works for Notepad, Chrome, Calculator, etc.
-        try:
-            from pywinauto import Application  # imported lazily
-
-            err_buffer = io.StringIO()
-            with contextlib.redirect_stderr(err_buffer):
-                app = Application(backend="uia").connect(title_re=f".*{name}.*", timeout=2)
-            app.top_window().set_focus()
-            log.info("Focused existing window: %s", name)
-            return f"{name} is already open — brought it to the front."
-        except Exception:
-            pass  # Not running yet; fall through to launch.
+        # launching a duplicate. connect_window() matches case-insensitively
+        # (pywinauto's title_re is case-sensitive).
+        existing = connect_window(name, timeout=2.0)
+        if existing is not None:
+            try:
+                existing.top_window().set_focus()
+                log.info("Focused existing window: %s", name)
+                return f"{name} is already open — brought it to the front."
+            except Exception:
+                log.warning("Could not focus %s", name, exc_info=True)
+                return (
+                    f"{name} is already open, but I couldn't bring it "
+                    "to the front."
+                )
 
         subprocess.Popen([executable])
         log.info("Opened app: %s -> %s", name, executable)

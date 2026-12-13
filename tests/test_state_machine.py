@@ -5,6 +5,8 @@ import threading
 import time
 from unittest.mock import patch
 
+import pytest
+
 from core.state_machine import State, StateEvent, StateMachine
 
 
@@ -383,3 +385,114 @@ def test_transition_if_increments_wake_id() -> None:
     assert sm.transition_if(State.LISTENING, State.PROCESSING)
     assert sm.transition_if(State.PROCESSING, State.LISTENING)
     assert sm.get_wake_id() == before + 2
+
+
+# ---------------------------------------------------------------------------
+# Step 11: hotkey re-registration
+# ---------------------------------------------------------------------------
+
+def test_is_hotkey_registered_reflects_state() -> None:
+    """is_hotkey_registered() tracks register/unregister."""
+    with patch("keyboard.add_hotkey"), patch("keyboard.remove_hotkey"):
+        sm = StateMachine()
+        assert sm.is_hotkey_registered() is False
+        sm.register_hotkey("ctrl+alt+j")
+        assert sm.is_hotkey_registered() is True
+        sm.unregister_hotkey()
+        assert sm.is_hotkey_registered() is False
+
+
+def test_reregister_hotkey_success_replaces_key() -> None:
+    """reregister_hotkey() removes the old key and registers the new one."""
+    with patch("keyboard.add_hotkey") as mock_add, \
+         patch("keyboard.remove_hotkey") as mock_remove:
+        sm = StateMachine()
+        sm.register_hotkey("ctrl+alt+j")
+        sm.reregister_hotkey("ctrl+shift+j")
+
+        assert sm._hotkey == "ctrl+shift+j"
+        assert sm.is_hotkey_registered() is True
+        mock_remove.assert_called_once_with("ctrl+alt+j")
+        mock_add.assert_any_call("ctrl+shift+j", sm.toggle_wake)
+
+
+def test_reregister_hotkey_failure_rolls_back() -> None:
+    """On failure the old hotkey is re-registered and still active."""
+    added: list[str] = []
+
+    def fake_add(hotkey, callback):
+        added.append(hotkey)
+        if hotkey == "bad+key":
+            raise OSError("conflict")
+
+    with patch("keyboard.add_hotkey", side_effect=fake_add), \
+         patch("keyboard.remove_hotkey"):
+        sm = StateMachine()
+        sm.register_hotkey("ctrl+alt+j")
+        with pytest.raises(RuntimeError):
+            sm.reregister_hotkey("bad+key")
+
+        assert sm._hotkey == "ctrl+alt+j"
+        assert sm.is_hotkey_registered() is True
+        # Initial registration + rollback re-add.
+        assert added.count("ctrl+alt+j") == 2
+
+
+def test_reregister_hotkey_failure_without_previous_leaves_unregistered() -> None:
+    """No previous hotkey + failed registration = still unregistered."""
+    with patch("keyboard.add_hotkey", side_effect=OSError("conflict")):
+        sm = StateMachine()
+        with pytest.raises(RuntimeError):
+            sm.reregister_hotkey("ctrl+alt+j")
+        assert sm.is_hotkey_registered() is False
+        assert sm._hotkey is None
+
+
+def test_reregister_hotkey_failure_message_mentions_conflict() -> None:
+    """The error message points at hotkey conflicts, like register_hotkey."""
+    def fake_add(hotkey, callback):
+        if hotkey == "bad+key":
+            raise OSError("conflict")
+
+    with patch("keyboard.add_hotkey", side_effect=fake_add), \
+         patch("keyboard.remove_hotkey"):
+        sm = StateMachine()
+        sm.register_hotkey("ctrl+alt+j")
+        try:
+            sm.reregister_hotkey("bad+key")
+        except RuntimeError as exc:
+            assert "Failed to register global hotkey" in str(exc)
+            assert "conflict" in str(exc).lower()
+        else:  # pragma: no cover - we expect an exception
+            raise AssertionError("Expected RuntimeError")
+
+
+# ---------------------------------------------------------------------------
+# Step 12: callback failures cannot break the state machine
+# ---------------------------------------------------------------------------
+
+def test_sleep_callback_exception_does_not_break_transition() -> None:
+    """A raising on_sleep callback must not prevent entering SLEEPING."""
+    sm = StateMachine(debounce_seconds=0)
+
+    def _boom():
+        raise RuntimeError("cue failed")
+
+    sm.set_on_sleep(_boom)
+    sm.transition(State.LISTENING, "wake")
+    sm.transition(State.SLEEPING, "sleep")
+
+    assert sm.get_state() == State.SLEEPING
+
+
+def test_toggle_survives_callback_exception() -> None:
+    """A raising wake/sleep callback must not break the hotkey toggle."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.set_on_wake(lambda: 1 / 0)
+
+    sm.toggle_wake()  # SLEEPING -> LISTENING
+    assert sm.get_state() == State.LISTENING
+
+    sm.set_on_sleep(lambda: 1 / 0)
+    sm.toggle_wake()  # LISTENING -> SLEEPING
+    assert sm.get_state() == State.SLEEPING

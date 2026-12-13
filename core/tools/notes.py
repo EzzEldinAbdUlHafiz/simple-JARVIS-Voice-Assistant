@@ -1,81 +1,126 @@
-"""Voice note tool: record until a pause or the word "stop", save to notes folder.
+"""Voice note tool: record a spoken note and save it as an MP3 audio file.
 
-Never raises; returns a spoken confirmation.
+The microphone capture ends on a pause (or at the configured timeout), so
+no transcription or "stop" keyword is needed. Raw PCM audio from
+:class:`core.listener.MicrophoneSource` is encoded with the LAME encoder
+bundled in the ``lameenc`` wheel — no external ffmpeg install required.
+
+Never raises; returns a spoken confirmation string.
 """
 
 from __future__ import annotations
 
 import datetime
 import logging
-import re
 from pathlib import Path
 
+import lameenc
+
 import config
-from core.listener import MicrophoneSource, ResultKind
+from core.listener import MicrophoneSource
 from core.recognizer import GoogleRecognizer
 
 log = logging.getLogger(__name__)
+
+# Optional state machine (wired by main) so a note is discarded if the user
+# stops Jarvis while it is recording.
+_state_machine = None
+
+
+def configure(state_machine=None) -> None:
+    """Wire the state machine so recording can be cancelled by the hotkey."""
+    global _state_machine
+    _state_machine = state_machine
+
 
 # Folder for saved notes: a "voice notes" folder in the project directory.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 NOTES_DIR = PROJECT_ROOT / "voice notes"
 
+# MP3 encoding settings (128 kbps, good quality, mono mic input).
+MP3_BITRATE = 128
+MP3_QUALITY = 2
+
 
 def voice_note(arguments: dict) -> str:
-    """Record a voice note and save it as a timestamped text file.
+    """Record a voice note from the mic and save it as a timestamped MP3.
 
-    Expected arguments: {"content": "<optional text>"}.
-    When ``content`` is provided, it is saved directly (useful when the LLM
-    supplies it). Otherwise the tool records from the microphone until a
-    pause or the word "stop", transcribes what was said, and saves it to a
-    timestamped file under the project "voice notes" folder.
+    The optional ``content`` argument is ignored — notes are audio, not
+    text. Recording stops on a pause, after ``config.LISTEN_TIMEOUT``
+    when no speech starts, or at ``config.PHRASE_TIME_LIMIT``.
 
-    Returns a spoken-ready confirmation string. Never raises.
+    Returns a spoken-ready confirmation. Never raises.
     """
-    content = arguments.get("content", "")
+    state_before = None
+    wake_id_before = None
+    if _state_machine is not None:
+        try:
+            state_before = _state_machine.get_state()
+            wake_id_before = _state_machine.get_wake_id()
+        except Exception:  # pragma: no cover - defensive
+            state_before = None
 
-    # If content was supplied (e.g. by the LLM), save it directly.
-    if content and content.strip():
-        return _save_note(content.strip())
-
-    # Otherwise record from the microphone.
     try:
-        recognizer = GoogleRecognizer()
-        mic = MicrophoneSource(recognizer)
-        result = mic.get_command()
+        mic = MicrophoneSource(GoogleRecognizer())
+        audio = mic.capture_audio(
+            listen_timeout=config.LISTEN_TIMEOUT,
+            phrase_time_limit=config.PHRASE_TIME_LIMIT,
+        )
     except Exception as exc:  # pragma: no cover - defensive
         log.exception("Failed to set up voice note recording")
         return f"Error: I couldn't record your note ({exc})."
 
-    if result.kind != ResultKind.SPEECH or not result.text:
-        if result.kind == ResultKind.SILENCE:
-            return "I didn't hear anything. Your note was not saved."
-        if result.kind == ResultKind.UNINTELLIGIBLE:
-            return "I couldn't make that out. Your note was not saved."
-        return f"Error: {result.error_detail or 'recording failed'}."
+    # If the hotkey stopped Jarvis during the blocking capture, do not save.
+    if _state_machine is not None and state_before is not None:
+        try:
+            if (
+                _state_machine.get_wake_id() != wake_id_before
+                or _state_machine.get_state() != state_before
+            ):
+                return "Cancelled."
+        except Exception:  # pragma: no cover - defensive
+            pass
 
-    text = result.text.strip()
-    # Trim at the word "stop" if present (standalone or mid-sentence).
-    lowered = text.lower()
-    stop_match = re.search(r"\bstop\b", lowered)
-    if stop_match:
-        text = text[: stop_match.start()].strip()
-    if not text:
+    if audio is None:
+        if getattr(mic, "last_capture_error", ""):
+            return config.MSG_MIC_ERROR
+        return "I didn't hear anything. Your note was not saved."
+    if not audio.frame_data:
         return "Your note was empty. Nothing was saved."
+    return _save_note(audio)
 
-    return _save_note(text)
+
+def _encode_mp3(audio) -> bytes:
+    """Encode raw 16-bit PCM audio from SpeechRecognition to MP3 bytes.
+
+    Raises on an unsupported sample width or when the encoder produces
+    no data; callers convert failures to spoken error messages.
+    """
+    if audio.sample_width != 2:
+        raise ValueError(f"unsupported sample width: {audio.sample_width}")
+    encoder = lameenc.Encoder()
+    encoder.set_bit_rate(MP3_BITRATE)
+    encoder.set_in_sample_rate(audio.sample_rate)
+    encoder.set_channels(1)
+    encoder.set_quality(MP3_QUALITY)
+    mp3_data = encoder.encode(audio.frame_data) + encoder.flush()
+    if not mp3_data:
+        raise ValueError("MP3 encoder produced no output")
+    return mp3_data
 
 
-def _save_note(text: str) -> str:
-    """Save text to a timestamped note file. Returns a spoken confirmation."""
+def _save_note(audio) -> str:
+    """Encode the audio and write a timestamped MP3 file. Never raises."""
     try:
+        mp3_bytes = _encode_mp3(audio)
         NOTES_DIR.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_text = "".join(c for c in text if c.isalnum() or c in " _-").strip()
-        short = safe_text[:40] or "note"
-        filename = f"{timestamp}_{short}.txt"
-        path = NOTES_DIR / filename
-        path.write_text(text, encoding="utf-8")
+        path = NOTES_DIR / f"voice_note_{timestamp}.mp3"
+        suffix = 1
+        while path.exists():  # avoid overwriting two notes in the same second
+            path = NOTES_DIR / f"voice_note_{timestamp}_{suffix}.mp3"
+            suffix += 1
+        path.write_bytes(mp3_bytes)
         log.info("Saved voice note: %s", path)
         return "Saved your voice note."
     except Exception as exc:  # pragma: no cover - defensive

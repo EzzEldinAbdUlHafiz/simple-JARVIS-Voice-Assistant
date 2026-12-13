@@ -2,6 +2,21 @@
 
 Tracks progress through the 13-step build guide. Updated after each step is completed and reviewed.
 
+## Current status (2026-12-13)
+
+- **Steps 1–12:** ✅ COMPLETE — the full voice pipeline, risk/confirmation flow,
+  all tools, HUD, setup wizard, settings, session mode and the hardening pass
+  are implemented.
+- **Step 13 (packaging):** ⬜ NOT STARTED.
+- **Latest change:** Step 12 hardening — every failure path now speaks and shows
+  a clear reason, the hotkey always stops speech and pending work, startup
+  degrades instead of crashing, and shutdown is guarded and clean.
+- **Tests:** `pytest -q` → **284 passed** (235 after Step 11 + 49 new/expanded
+  Step 12 tests). GUI smoke test `tests/wizard_smoke.py` passes.
+- **Branch:** `dev`. Manual forced-failure checks are listed in
+  `STEP12_MANUAL_TESTING.md`; earlier live checks are in
+  `STEP11_MANUAL_TESTING.md` and `STEP10_MANUAL_TESTING.md`.
+
 ---
 
 ## Step 1: Environment and Skeleton ✅ COMPLETE
@@ -495,7 +510,179 @@ Spoke a ~20-word sentence, cancelled after ~1 s, then spoke again, repeated 10×
 
 - End-to-end voice verification ("each command works by voice", typing into Notepad 3× in a row) requires a live microphone and a valid Gemini API key; handler logic and registry wiring are fully unit-tested.
 - `type_text` confirmation flows through the existing Step 8/9 async confirmation flow (HUD buttons + voice yes/no).
+- **Change after Step 11:** voice notes now record microphone audio and save it as timestamped `voice_note_*.mp3` files in the project `voice notes/` folder, using the `lameenc` wheel (bundled LAME encoder — no external ffmpeg needed). The text-transcription/`content` path was removed; `MicrophoneSource.capture_audio()` returns raw `sr.AudioData`. `tests/test_notes.py` rewritten (9 tests, real MP3 frame-sync check); registry schema and tool description updated.
 
 ---
 
-## Steps 11–13 ⬜ NOT STARTED
+## Step 11: Setup Wizard, Settings and Session Mode ✅ COMPLETE
+
+**Date:** 2026-12-13  
+**Status:** All "Done when" checkpoints implemented; manual GUI verification pending live runs  
+**Python version:** 3.12.10 (in venv)  
+**Plan:** `step 11 plan.md`
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `core/settings.py` | NEW: `Settings` dataclass + `SettingsStore` — hotkey and LLM provider persisted to `%APPDATA%\Jarvis\settings.json`. Missing/corrupt file → defaults; NIM coerced to gemini (stub); atomic save (temp file + `os.replace`); never raises. |
+| `config.py` | Added `SETTINGS_PATH`, `HOTKEY_ALTERNATIVES` (ctrl+alt/j, ctrl+shift+j, alt+shift+j, ctrl+alt+k), `SESSION_MODE` (CLI `--session` overrides). |
+| `core/llm/gemini.py` | Added `test_api_key(api_key)` — one tiny request, no retries, error classified via the existing `_classify_error`; never logs or returns the key. |
+| `core/state_machine.py` | Added `reregister_hotkey(new)` (remove old → register new → rollback to old on failure) and `is_hotkey_registered()`. |
+| `core/llm/processor.py` | Added `set_provider()`; `main._LlmWithExecutor` delegates so a settings change swaps the provider live. |
+| `ui/setup_wizard.py` | Rewritten: `SetupWizard` orchestrator + `WizardWindow` (customtkinter `CTkToplevel`, modal, topmost). Wizard mode: 5 sequential steps + summary. Settings mode: tabs (API key, Microphone, Hotkey, Provider). All blocking work (key test, mic capture, calibration, hotkey wait, re-registration) runs on worker threads with `after()` polling — the UI never freezes. |
+| `ui/hud.py` | Gear opens a real `on_settings` callback (messagebox fallback); added `set_hotkey_label()` for live footer updates. |
+| `main.py` | `argparse --session`; settings loaded before provider build; startup callback (`root.after(50, _startup)`): first-run wizard → hotkey registration → loop start. Session mode registers the hotkey, runs the three-check self-check, shows PASS/FAIL per check and continues. Gear wired; live hotkey/provider changes applied. |
+| `run.bat` | Forwards arguments (`python main.py %*`) so `run.bat --session` works. |
+| `tests/test_settings.py` | NEW: 13 tests — defaults, roundtrip, corruption, type fallbacks, NIM coercion, atomic save, save-failure, temp cleanup. |
+| `tests/test_setup_wizard.py` | NEW: 13 tests — first-run detection (4 combos + keyring failure), self-check (all pass, per-failure-kind, hotkey override, mic crash), hotkey persistence, read-only keyring check. |
+| `tests/test_state_machine.py` | +5 tests: re-registration success, rollback, no-previous-key failure, message content, `is_hotkey_registered()`. |
+| `tests/test_gemini_provider.py` | +7 tests: `test_api_key` success/empty/bad key/rate limit/model not found/timeout/no key leak. |
+| `tests/test_llm_processor.py` | +1 test: `_LlmWithExecutor.set_provider` delegates. |
+| `tests/wizard_smoke.py` | NEW: hidden-window GUI smoke test — walks all 6 wizard pages and all settings tabs with fakes. |
+| `STEP11_MANUAL_TESTING.md` | NEW: forced-failure and happy-path manual checks. |
+
+### First-run / session logic
+
+- **First run** = no saved API key **or** no `calibration.json` → five-step wizard (skippable with a warning; the gear can finish setup later). Later launches skip it.
+- **Session mode** (`--session`): no wizard; self-check of key (tiny Gemini request), mic (one capture), hotkey (registration). Failures are named exactly; the HUD continues regardless.
+- Wizard pages: API key → microphone → noise calibration → hotkey → voice test, each with Test/Retry and explicit pass/fail. Closing early asks for confirmation.
+- Settings gear: change key (test before save), recalibrate, change hotkey (applied live with rollback), provider (Gemini active, NIM disabled until implemented).
+- Opening settings puts Jarvis to SLEEPING first so recalibration never fights the listening loop.
+
+### Checkpoints verified
+
+- [x] Fresh machine state (no key, no calibration) runs the wizard; later launches go straight to the HUD (logic tested; live run in `STEP11_MANUAL_TESTING.md`)
+- [x] Session mode starts without the wizard and reports exactly which check failed
+- [x] Each wizard step reports pass/fail clearly when forced to fail (key test classification, mic result kinds, hotkey timeout, voice No)
+- [x] Settings gear changes the key, recalibrates, changes the hotkey (live, with rollback) and shows the provider choice
+- [x] API key is saved only after a successful test; never logged or echoed
+- [x] Blocking calls never run on the main thread; modal wizard on top of the always-on-top HUD
+- [x] `pytest` → **235 passed** (186 from Steps 1–10 + 45 Step 11 + 4 net new MP3-note tests), no regressions
+- [x] `tests/wizard_smoke.py` builds all wizard pages and settings tabs without errors
+
+### Deviations from brief (all deliberate)
+
+- Settings live in `settings.json` (agreed decision); key stays in keyring, calibration in `calibration.json`.
+- NIM is shown but disabled in the provider tab — the provider is still a stub.
+- Session-mode failures continue to the HUD (agreed decision) instead of blocking startup.
+- The wizard is skippable with a warning (agreed decision); it reappears on later launches until key + calibration both pass, per the guide's first-run rule.
+- Hotkey changes in settings use `reregister_hotkey()` (test = successful registration with rollback) rather than a press detection, because the live hotkey is already registered; the wizard's first-run test uses press detection on a temporary registration before the real one exists.
+
+### Notes
+
+- `main.py` startup order changed: the hotkey is now registered **after** the wizard/self-check so the wizard's temporary test hotkey cannot conflict with the live one.
+- Known pre-existing issue (out of Step 11 scope, candidate for Step 12): `apps.open_app` still uses the case-sensitive `title_re` connect for its "already running" focus path; `connect_window()` (case-insensitive) is used by `close_app`, `is_app_running` and `type_text`.
+
+---
+
+## Step 12: Hardening and Error Handling Pass ✅ COMPLETE
+
+**Date:** 2026-12-13  
+**Status:** All stages implemented; unit suite green; manual forced-failure checks
+listed in `STEP12_MANUAL_TESTING.md`  
+**Python version:** 3.12.10 (in venv)  
+**Plan:** `step 12 plan.md`
+
+### Goal
+
+Make every failure path safe: no microphone, mic unplugged mid-run, no internet,
+bad/expired key, rate limit, tool exception, missing app, and displays without
+brightness support must each produce a clear spoken **and** on-screen message and
+leave the app usable. The hotkey must always stop speech (queued and in flight),
+a pending confirmation, and any plan that has not executed. Timers, notes and
+logs live in sensible folders and the app exits cleanly.
+
+### What was built
+
+| File | Purpose |
+|------|---------|
+| `config.py` | New constants: `RECOGNITION_TIMEOUT`, `MIC_ERROR_BACKOFF`, `LOOP_ERROR_BACKOFF`, `CRASH_SPEAK_COOLDOWN`; new messages: confirmation timeout, internal error, audio unavailable, brightness unsupported, tool failed, TTS unavailable, hotkey fallback. |
+| `core/logger.py` | Creates the log directory in `__init__` and before every write, so a deleted `%APPDATA%\Jarvis` is recreated instead of silently losing logs. |
+| `core/crash.py` | NEW: `CrashReporter` — logs, publishes a HUD error, flashes ERROR and speaks (throttled, re-entrancy-safe). Installs `sys.excepthook`, `threading.excepthook` and a Tk callback hook via `install(root)`. |
+| `core/state_machine.py` | All transition callbacks (`on_sleep`, `on_listening`, `on_wake`, `on_error`) run through a guarded `_invoke`; a failing cue can no longer break a transition or the hotkey toggle. |
+| `core/recognizer.py` | `GoogleRecognizer.operation_timeout = config.RECOGNITION_TIMEOUT` so a dead network cannot hang recognition forever. |
+| `core/listener.py` | `UnavailableMicrophoneSource` (typed MIC_ERROR results, no crash); `MicrophoneSource.last_capture_error` distinguishes dead mic from silence; each loop iteration is guarded and recovers PROCESSING/SPEAKING to LISTENING with a HUD message and throttled speech; final spoken lines are mirrored to the HUD; no SPEAKING transition without voice output; confirmation capture rewritten — HUD buttons drained, timeout line spoken, sleep/mic/service failures abort without executing, stale answers drained, pending plan cancelled. |
+| `core/llm/processor.py` | Clears `last_plan` at the start of every call and converts unexpected provider/validation exceptions into the invalid-response message, so a previous plan can never execute after a failed call. |
+| `core/llm/gemini.py` | Public `classify_error()` so tools reuse the distinct missing-key/bad-key/rate-limit/network/timeout messages. |
+| `core/tools/executor.py` | `cancel_confirmation()` hides the panel and clears state; stale HUD answers are drained before each ask; tool exceptions are sanitized to `Error: <tool> failed. Check the log for details.`; `None` results normalize to an empty string. |
+| `core/tools/notes.py` | `configure(state_machine=...)` lets a note be discarded if the hotkey stops Jarvis mid-recording; a dead mic reports `MSG_MIC_ERROR` instead of "didn't hear anything". |
+| `core/tools/timers.py` | `configure(state_machine=...)` so a firing timer enters SPEAKING while LISTENING (never transcribes itself); speaks safely while SLEEPING; `shutdown()` cancels all timers on exit. |
+| `core/tools/answer.py` | Reuses the LLM classifier for bad key, rate limit, network and timeout; empty responses use the invalid-response line; no raw exception text is spoken. |
+| `core/tools/apps.py` | `open_app` focuses an existing window through the case-insensitive `connect_window()` instead of the old case-sensitive `title_re`, and never launches a duplicate. |
+| `core/tools/brightness.py` | Unsupported display returns `MSG_BRIGHTNESS_UNSUPPORTED` (no raw driver detail). |
+| `core/tools/volume.py` | Missing output endpoint returns `MSG_AUDIO_UNAVAILABLE`. |
+| `core/feedback.py` | `available` flag; `stop()` cancels queued/in-flight speech before joining the worker; new `NullFeedback` for a TTS failure (`available = False`, all calls safe). |
+| `main.py` | `_LlmWithExecutor` guards: `cancel_pending()`, state check before authorize/execute, empty-speech and empty-result normalization, continuation re-checks LISTENING. Startup degrades: `UnavailableMicrophoneSource`, `NullFeedback`, `_UnavailableProvider`. Automatic hotkey fallback (`_register_hotkey_with_fallback`) persists the winning key and announces it. Timer/note/loop wiring; `CrashReporter.install`; guarded idempotent `on_close` that cancels confirmation, shuts down timers, unregisters the hotkey, stops the loop and feedback. |
+| `ui/hud.py` | Status messages honour the event `slot` (`heard` vs status) and show errors in red; tool results and failures appear on line 2 while the heard text stays on line 1. |
+| `ui/setup_wizard.py` | `show_startup_error()` for non-fatal startup warnings. |
+| `tests/test_crash.py` | NEW: reporter logs/publishes/flashes, speech is throttled, re-entrancy is safe, install is guarded. |
+| `tests/test_main.py` | NEW: hotkey preferred/fallback/all-fail behaviour, plus a full startup/shutdown wiring smoke test (fake HUD/wizard/loop) that catches constructor-argument mistakes before launch. |
+| `tests/test_logger.py`, `test_llm_processor.py`, `test_listener.py`, `test_recognizer.py`, `test_state_machine.py`, `test_executor.py`, `test_notes.py`, `test_timers.py`, `test_feedback.py`, `test_answer.py`, `test_apps.py`, `test_brightness.py`, `test_volume.py` | Expanded with 48 Step 12 tests covering every failure path above. |
+| `STEP12_MANUAL_TESTING.md` | NEW: failure matrix (A1–A13), stop matrix (B1–B10), folders/exit matrix (C1–C9), regression and troubleshooting. |
+| `README.md` | Exact folder layout, "Errors and stopping" section, troubleshooting rows. |
+
+### Checkpoints (test count after each stage)
+
+| Stage | Scope | Tests |
+|---|---|---|
+| Baseline (after Step 11) | — | 235 |
+| 1 | Safety net, messages, folders, crash reporter | 240 |
+| 2 | LLM correctness and execution guards | 249 |
+| 3 | Recognition and listening-loop resilience | 258 |
+| 4 | Confirmation hardening and stop guarantees | 265 |
+| 5 | Startup fallbacks and clean shutdown | 274 |
+| 6 | Tool failure messages and timer/note behaviour | 283 |
+| 7 | HUD clarity | 283 |
+| 8 | Docs and regression | 284 |
+
+Final: `pytest -q` → **284 passed**, 3 warnings (pre-existing `audioop`/`aifc`
+deprecations and the `google.generativeai` end-of-support notice).
+`tests/wizard_smoke.py` → "Wizard smoke test passed."
+
+### Deviations from the plan (all deliberate)
+
+- Blocking `Microphone.listen()` and blocking Gemini requests cannot be
+  interrupted mid-call. Their results are discarded with the wake-id/state guard
+  instead of an async rewrite. A sleep press during a capture takes effect when
+  the capture ends (bounded by the listen/phrase limits), not instantly.
+- `NullFeedback` is used when TTS construction fails; the app still listens and
+  shows text but does not enter SPEAKING.
+- Hotkey fallback persists the winning key to `settings.json` and announces it
+  with `MSG_HOTKEY_FALLBACK`.
+- Colour of error status lines is driven by `MessageEvent.kind`, with a
+  prefix-based classifier for final spoken lines.
+
+### Fixes applied during manual verification (2026-12-13)
+
+- **Startup crash in `main.py`:** the real `CrashReporter` was constructed with
+  `log=log`, but its parameter is `logger=`. `pytest` was green because no test
+  built the reporter with main's arguments, so `python main.py` raised
+  `TypeError` before the HUD appeared. Fixed the keyword and added
+  `test_main_starts_and_shuts_down_without_wiring_errors`, which runs the full
+  startup/shutdown wiring with a fake HUD, wizard and listening loop. Test count
+  went from 283 to **284**.
+- **Runbook:** `STEP12_MANUAL_TESTING.md` gained a copy/paste command section,
+  including optional venv activation (`.\.venv\Scripts\Activate.ps1`) and a
+  reset recipe.
+
+### Known limitations
+
+- A microphone capture or LLM request already in flight is not aborted; its
+  result is ignored when it returns. Maximum wait is the configured phrase /
+  listen / LLM timeout.
+- Timers live in memory and do not survive a restart (unchanged from Step 9).
+- Cue files, settings and calibration remain per-user under `%APPDATA%\Jarvis`.
+
+### Manual verification
+
+See `STEP12_MANUAL_TESTING.md`. It covers A1–A13 (no mic, unplugged mic, no
+internet, bad/expired/missing key, rate limit, tool exception, app not found,
+brightness, audio output, log folder, TTS), B1–B10 (hotkey, buttons, voice,
+timeout, LLM-in-flight, unclear answer), C1–C9 (timers, notes, folders, clean
+exit, restart) and normal regression. Live microphone/key runs were pending at
+commit time; automated coverage exercises the same paths with fakes.
+
+---
+
+## Step 13: Packaging ⬜ NOT STARTED

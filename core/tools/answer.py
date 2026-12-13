@@ -11,6 +11,7 @@ import logging
 import google.generativeai as genai
 
 import config
+from core.llm.gemini import classify_error
 from core.secrets import get_key
 
 log = logging.getLogger(__name__)
@@ -36,7 +37,7 @@ def answer(arguments: dict) -> str:
 
     api_key = get_key()
     if not api_key:
-        return "I need an API key before I can answer."
+        return config.MSG_LLM_MISSING_KEY
 
     try:
         genai.configure(api_key=api_key)
@@ -51,8 +52,11 @@ def answer(arguments: dict) -> str:
         )
         text = (response.text or "").strip()
         if not text:
-            return "I couldn't work that out. Try again."
+            return config.MSG_LLM_INVALID_RESPONSE
         return text
     except Exception as exc:  # pragma: no cover - defensive
+        # Reuse the LLM layer's classifier so a bad key, rate limit, timeout
+        # or missing network gets its distinct spoken message instead of a
+        # raw exception.
         log.exception("Answer tool failed")
-        return f"Error: I couldn't answer that ({exc})."
+        return classify_error(exc).spoken_message

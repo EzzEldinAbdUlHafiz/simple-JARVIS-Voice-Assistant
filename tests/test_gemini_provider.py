@@ -249,3 +249,94 @@ def test_empty_text_returns_plan() -> None:
 
     assert plan.speech == "I didn't catch that."
     assert plan.steps == []
+
+
+# ---------------------------------------------------------------------------
+# Step 11: API key test helper (setup wizard / session self-check)
+# ---------------------------------------------------------------------------
+
+from core.llm.gemini import test_api_key as verify_api_key  # noqa: E402
+
+
+def test_verify_api_key_success() -> None:
+    """A working key returns (True, a positive message)."""
+    model = _mock_model("OK")
+    with patch("google.generativeai.configure"), \
+         patch("google.generativeai.GenerativeModel", return_value=model):
+        ok, message = verify_api_key("good-key")
+
+    assert ok is True
+    assert "works" in message.lower()
+
+
+def test_verify_api_key_empty_key() -> None:
+    """An empty/whitespace key fails without any network call."""
+    for key in ("", "   "):
+        ok, message = verify_api_key(key)
+        assert ok is False
+        assert "No API key" in message
+
+
+def test_verify_api_key_bad_key() -> None:
+    """PermissionDenied maps to the bad-key spoken message."""
+    from google.api_core.exceptions import PermissionDenied
+
+    model = _mock_model("", exc=PermissionDenied("API key not valid"))
+    with patch("google.generativeai.configure"), \
+         patch("google.generativeai.GenerativeModel", return_value=model):
+        ok, message = verify_api_key("supersecret123")
+
+    assert ok is False
+    assert message == "My API key is not valid."
+
+
+def test_verify_api_key_rate_limit() -> None:
+    """TooManyRequests maps to the rate-limit spoken message."""
+    from google.api_core.exceptions import TooManyRequests
+
+    model = _mock_model("", exc=TooManyRequests("quota"))
+    with patch("google.generativeai.configure"), \
+         patch("google.generativeai.GenerativeModel", return_value=model):
+        ok, message = verify_api_key("key")
+
+    assert ok is False
+    assert message == "I've reached my request limit. Try again later."
+
+
+def test_verify_api_key_model_not_found() -> None:
+    """A 404 model-not-found maps to the model-error spoken message."""
+    from google.api_core.exceptions import NotFound
+
+    model = _mock_model("", exc=NotFound("models/nope is not found"))
+    with patch("google.generativeai.configure"), \
+         patch("google.generativeai.GenerativeModel", return_value=model):
+        ok, message = verify_api_key("key")
+
+    assert ok is False
+    assert message == "My model is not available. Try again later."
+
+
+def test_verify_api_key_timeout() -> None:
+    """DeadlineExceeded maps to the timeout spoken message."""
+    from google.api_core.exceptions import DeadlineExceeded
+
+    model = _mock_model("", exc=DeadlineExceeded("deadline"))
+    with patch("google.generativeai.configure"), \
+         patch("google.generativeai.GenerativeModel", return_value=model):
+        ok, message = verify_api_key("key")
+
+    assert ok is False
+    assert message == "I couldn't reach my brain in time. Try again."
+
+
+def test_verify_api_key_never_leaks_the_key() -> None:
+    """The key never appears in the returned message."""
+    from google.api_core.exceptions import PermissionDenied
+
+    secret = "supersecret-do-not-leak-123"
+    model = _mock_model("", exc=PermissionDenied(f"API key {secret} not valid"))
+    with patch("google.generativeai.configure"), \
+         patch("google.generativeai.GenerativeModel", return_value=model):
+        ok, message = verify_api_key(secret)
+
+    assert secret not in message

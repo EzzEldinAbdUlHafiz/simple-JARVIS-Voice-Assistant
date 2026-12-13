@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 
+import config
+
 log = logging.getLogger(__name__)
 
 # Lazily imported so importing this module never fails on a machine without
@@ -45,9 +47,9 @@ def set_volume(arguments: dict) -> str:
         volume.SetMasterVolumeLevelScalar(percentage / 100.0, None)
         log.info("Set volume to %d%%", percentage)
         return f"Volume set to {percentage} percent."
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         log.exception("Failed to set volume")
-        return f"Error: could not set volume ({exc})."
+        return config.MSG_AUDIO_UNAVAILABLE
 
 
 def adjust_volume(arguments: dict) -> str:
@@ -69,6 +71,6 @@ def adjust_volume(arguments: dict) -> str:
         percent = int(round(target * 100))
         log.info("Adjusted volume by %d -> %d%%", delta, percent)
         return f"Volume adjusted to {percent} percent."
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         log.exception("Failed to adjust volume")
-        return f"Error: could not adjust volume ({exc})."
+        return config.MSG_AUDIO_UNAVAILABLE

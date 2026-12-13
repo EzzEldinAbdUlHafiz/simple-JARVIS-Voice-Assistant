@@ -61,6 +61,8 @@ class HUD:
         self.answer_queue = queue.Queue()
         # Set by main.py to shut down background services on close.
         self.on_close = None
+        # Set by main.py (Step 11): opens the setup/settings window.
+        self.on_settings = None
 
         self.root = ctk.CTk()
 
@@ -77,6 +79,7 @@ class HUD:
         self._previous_state = State.SLEEPING
         self._heard = ""
         self._status = ""
+        self._status_kind = "info"
         self._confirm_visible = False
         self._shutdown = False
         self._state_enter_time = time.monotonic()
@@ -377,7 +380,17 @@ class HUD:
     # Footer gear
     # ------------------------------------------------------------------ #
     def _on_gear(self) -> None:
-        messagebox.showinfo("Settings", "Settings wizard is a stub (Step 11).")
+        if self.on_settings is not None:
+            try:
+                self.on_settings()
+            except Exception:
+                log.exception("Settings handler failed")
+        else:
+            messagebox.showinfo("Settings", "Settings are not available.")
+
+    def set_hotkey_label(self, hotkey: str) -> None:
+        """Update the footer hotkey label (main thread only)."""
+        self._lbl_footer.configure(text=f"Hotkey: {hotkey}")
 
     # ------------------------------------------------------------------ #
     # Lifecycle
@@ -482,6 +495,18 @@ class HUD:
             print(f"[HUD] Heard: {self._heard[:60]}{'…' if len(self._heard) > 60 else ''}")
 
     def _handle_message(self, event: MessageEvent) -> None:
-        self._status = event.text or ""
+        text = event.text or ""
+        if event.slot == "heard":
+            self._heard = text
+        else:
+            self._status = text
+            self._status_kind = event.kind or "info"
+            self._lbl_status.configure(
+                text_color=(
+                    config.HUD_COLOR_ERROR
+                    if self._status_kind == "error"
+                    else config.HUD_COLOR_TEXT_BRIGHT
+                )
+            )
         self._update_text()
         print(f"[HUD] Status: {self._status[:60]}{'…' if len(self._status) > 60 else ''}")
