@@ -465,3 +465,34 @@ def test_reregister_hotkey_failure_message_mentions_conflict() -> None:
             assert "conflict" in str(exc).lower()
         else:  # pragma: no cover - we expect an exception
             raise AssertionError("Expected RuntimeError")
+
+
+# ---------------------------------------------------------------------------
+# Step 12: callback failures cannot break the state machine
+# ---------------------------------------------------------------------------
+
+def test_sleep_callback_exception_does_not_break_transition() -> None:
+    """A raising on_sleep callback must not prevent entering SLEEPING."""
+    sm = StateMachine(debounce_seconds=0)
+
+    def _boom():
+        raise RuntimeError("cue failed")
+
+    sm.set_on_sleep(_boom)
+    sm.transition(State.LISTENING, "wake")
+    sm.transition(State.SLEEPING, "sleep")
+
+    assert sm.get_state() == State.SLEEPING
+
+
+def test_toggle_survives_callback_exception() -> None:
+    """A raising wake/sleep callback must not break the hotkey toggle."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.set_on_wake(lambda: 1 / 0)
+
+    sm.toggle_wake()  # SLEEPING -> LISTENING
+    assert sm.get_state() == State.LISTENING
+
+    sm.set_on_sleep(lambda: 1 / 0)
+    sm.toggle_wake()  # LISTENING -> SLEEPING
+    assert sm.get_state() == State.SLEEPING

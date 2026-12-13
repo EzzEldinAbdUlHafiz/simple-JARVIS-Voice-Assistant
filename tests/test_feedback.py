@@ -536,3 +536,45 @@ def test_consecutive_cues_no_raise(monkeypatch):
     assert calls[1][0].endswith("error.wav")
     assert all(flags & winsound.SND_ASYNC for _, flags in calls)
     fb.stop()
+
+
+# ---------------------------------------------------------------------------
+# Step 12: shutdown and degraded (no-TTS) feedback
+# ---------------------------------------------------------------------------
+
+def test_feedback_is_available():
+    """A working feedback engine reports itself as available."""
+    fb, _ = _make_feedback()
+    try:
+        assert fb.available is True
+    finally:
+        fb.stop()
+
+
+def test_stop_cancels_in_flight_first(monkeypatch):
+    """stop() clears/cancels speech before joining the worker."""
+    fb, _ = _make_feedback()
+    calls = []
+    monkeypatch.setattr(fb, "cancel", lambda: calls.append("cancel"))
+
+    fb.stop()
+
+    assert calls == ["cancel"]
+
+
+def test_null_feedback_is_safe():
+    """NullFeedback accepts every public call and never enters SPEAKING."""
+    from core.feedback import NullFeedback
+
+    fb = NullFeedback()
+
+    fb.speak("hello")
+    fb.cancel()
+    fb.play_wake_cue()
+    fb.play_sleep_cue()
+    fb.play_error_cue()
+    fb.stop()
+
+    assert fb.available is False
+    assert fb.cue_duration() == 0.0
+    assert fb.idle.is_set()

@@ -13,6 +13,7 @@ thread) cannot corrupt ``current`` or ``previous``.
 """
 
 import queue
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ from enum import Enum, auto
 import keyboard
 
 import config
+
+log = logging.getLogger(__name__)
 
 
 class State(Enum):
@@ -131,11 +134,11 @@ class StateMachine:
             event = StateEvent(new_state, self.previous, message)
             self._publish(event)
         if sleep_cb is not None:
-            sleep_cb()
+            self._invoke(sleep_cb, "on_sleep")
         if wake_cb is not None:
-            wake_cb()
+            self._invoke(wake_cb, "on_listening")
         if wake_cue_cb is not None:
-            wake_cue_cb()
+            self._invoke(wake_cue_cb, "on_wake")
 
     def get_state(self) -> State:
         """Return the current state (thread-safe)."""
@@ -178,11 +181,11 @@ class StateMachine:
             event = StateEvent(new_state, self.previous, message)
             self._publish(event)
         if sleep_cb is not None:
-            sleep_cb()
+            self._invoke(sleep_cb, "on_sleep")
         if wake_cb is not None:
-            wake_cb()
+            self._invoke(wake_cb, "on_listening")
         if wake_cue_cb is not None:
-            wake_cue_cb()
+            self._invoke(wake_cue_cb, "on_wake")
         return True
 
     def error_flash(self, message: str = "Error") -> None:
@@ -201,8 +204,7 @@ class StateMachine:
             self._error_timer.daemon = True
             self._error_timer.start()
         self._publish(event)
-        if self._on_error is not None:
-            self._on_error()
+        self._invoke(self._on_error, "on_error")
 
     def return_from_error(self) -> None:
         """Return to the state that was active before the error flash.
@@ -225,6 +227,19 @@ class StateMachine:
         if self._error_timer is not None:
             self._error_timer.cancel()
             self._error_timer = None
+
+    def _invoke(self, callback, label: str) -> None:
+        """Run a transition callback; log and swallow its exception.
+
+        A broken cue/cancel callback must never break the hotkey or leave
+        the state machine half-updated.
+        """
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:  # pragma: no cover - defensive
+            log.exception("State callback %r failed", label)
 
     # ------------------------------------------------------------------
     # Confirmation state (async voice + button confirmation)
@@ -326,11 +341,11 @@ class StateMachine:
         # Call callbacks outside the lock so they can't deadlock
         # if they re-enter this state machine.
         if sleep_cb is not None:
-            sleep_cb()
+            self._invoke(sleep_cb, "on_sleep")
         if wake_cb is not None:
-            wake_cb()
+            self._invoke(wake_cb, "on_listening")
         if wake_cue_cb is not None:
-            wake_cue_cb()
+            self._invoke(wake_cue_cb, "on_wake")
 
     def _do_transition_locked(self, new_state: State, message: str) -> None:
         """Caller must hold ``_lock``. Returns the sleep callback (if any)

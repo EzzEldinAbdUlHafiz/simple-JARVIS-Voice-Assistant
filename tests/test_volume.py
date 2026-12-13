@@ -29,3 +29,19 @@ def test_adjust_volume_requires_number():
     """adjust_volume with a non-numeric delta refuses."""
     result = volume.adjust_volume({"delta": "up"})
     assert result.startswith("Refused")
+
+
+# ---------------------------------------------------------------------------
+# Step 12: no audio output endpoint
+# ---------------------------------------------------------------------------
+
+def test_missing_audio_endpoint_message(monkeypatch):
+    """A missing output device speaks a short line, not a raw exception."""
+
+    def _boom():
+        raise RuntimeError("no audio endpoint")
+
+    monkeypatch.setattr(volume, "_get_volume_interface", _boom)
+
+    assert volume.set_volume({"percentage": 30}) == volume.config.MSG_AUDIO_UNAVAILABLE
+    assert volume.adjust_volume({"delta": 10}) == volume.config.MSG_AUDIO_UNAVAILABLE

@@ -36,15 +36,18 @@ import logging
 import queue
 
 from core.listener import (
-    MicrophoneSource,
     ListeningLoop,
+    MessageEvent,
+    MicrophoneSource,
+    UnavailableMicrophoneSource,
 )
 from core.logger import Logger
 from core.recognizer import GoogleRecognizer
 from core.result_handler import ResultHandler
 from core.settings import SettingsStore
-from core.state_machine import StateMachine
-from core.feedback import Feedback
+from core.state_machine import State, StateMachine
+from core.feedback import Feedback, NullFeedback
+from core.crash import CrashReporter
 from core.llm import GeminiProvider, NIMProvider, LLMProcessor
 from core.tools import (
     answer,
@@ -65,6 +68,9 @@ from ui.hud import HUD
 from ui.setup_wizard import SetupWizard
 
 import config
+
+
+log = logging.getLogger(__name__)
 
 
 def _build_registry() -> Registry:
@@ -217,6 +223,17 @@ def _build_registry() -> Registry:
     return registry
 
 
+class _UnavailableProvider:
+    """Fallback LLM provider used when construction fails.
+
+    ``LLMProcessor`` catches the error and speaks the standard invalid
+    response message, so the app stays usable.
+    """
+
+    def interpret(self, text):
+        raise RuntimeError("LLM provider unavailable")
+
+
 def _build_llm_provider(registry: Registry, provider_name: str | None = None):
     """Build the LLM provider for ``provider_name`` (default config)."""
     name = provider_name or getattr(config, "LLM_PROVIDER", "gemini")
@@ -237,6 +254,45 @@ def _parse_args():
     return parser.parse_args()
 
 
+def _register_hotkey_with_fallback(
+    state_machine, settings_store, preferred: str
+) -> str | None:
+    """Register ``preferred`` or the first working alternative.
+
+    The hotkey is the only guaranteed stop mechanism, so a taken key must
+    not leave Jarvis without one. The winning key is persisted when it
+    differs from the preferred one. Returns the registered hotkey, or
+    ``None`` when every candidate failed.
+    """
+    candidates = [preferred]
+    for key in getattr(config, "HOTKEY_ALTERNATIVES", []):
+        if key not in candidates:
+            candidates.append(key)
+
+    last_error = None
+    for key in candidates:
+        try:
+            state_machine.register_hotkey(key)
+        except Exception as exc:
+            last_error = exc
+            log.warning("Hotkey %r could not be registered: %s", key, exc)
+            continue
+
+        if key != preferred:
+            try:
+                current = settings_store.load()
+                current.hotkey = key
+                settings_store.save(current)
+            except Exception:  # pragma: no cover - never crash
+                log.warning("Could not persist fallback hotkey %r", key, exc_info=True)
+            log.info("Using fallback hotkey %r.", key)
+        return key
+
+    if last_error is not None:
+        log.error("No hotkey could be registered: %s", last_error)
+    return None
+
+
 class _LlmWithExecutor:
     """Wraps LLMProcessor to add Step 8 risk authorization + execution.
 
@@ -253,14 +309,37 @@ class _LlmWithExecutor:
     :meth:`continue_after_confirmation` to proceed or refuse.
     """
 
-    def __init__(self, processor: LLMProcessor, executor: Executor) -> None:
+    def __init__(
+        self,
+        processor: LLMProcessor,
+        executor: Executor,
+        state_machine=None,
+    ) -> None:
         self._processor = processor
         self._executor = executor
+        self._sm = state_machine
         self._pending_plan: Plan | None = None  # plan awaiting confirmation
 
     def set_provider(self, provider) -> None:
         """Swap the LLM provider at runtime (settings change)."""
         self._processor.set_provider(provider)
+
+    def _cancelled(self) -> bool:
+        """True when the user has stopped Jarvis since processing began.
+
+        A hotkey press moves the state out of PROCESSING (usually to
+        SLEEPING), which must prevent any not-yet-started action.
+        """
+        if self._sm is None:
+            return False
+        try:
+            return self._sm.get_state() != State.PROCESSING
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    def cancel_pending(self) -> None:
+        """Drop a plan awaiting confirmation without executing it."""
+        self._pending_plan = None
 
     def process(self, text: str) -> str | None:
         """Interpret text via the LLM, then authorize + execute the plan.
@@ -269,30 +348,64 @@ class _LlmWithExecutor:
         (e.g. confirmation is pending — the question was already spoken).
         """
         line = self._processor.process(text)
-        if line is None:
+        plan = self._processor.last_plan
+
+        # No validated plan: the line is a chat reply or an error message.
+        if plan is None:
+            if isinstance(line, str) and line.strip():
+                return line
             return None
 
-        plan = self._processor.last_plan
-        if plan is None:
-            return line
+        # The hotkey may have stopped Jarvis while the LLM was thinking.
+        if self._cancelled():
+            self.cancel_pending()
+            return None
 
-        decision = self._executor.authorize(plan.steps)
+        try:
+            decision = self._executor.authorize(plan.steps)
+        except Exception:
+            log.exception("Authorizing the plan failed")
+            return config.MSG_TOOL_FAILED
+
         if decision == "proceed":
-            # Run the tools; prefer actual tool results so system/LLM output
-            # (time, date, answers, notes) is spoken, falling back to the
-            # LLM's speech line when results are empty.
-            results = self._executor.execute_steps(plan.steps)
-            if results:
-                return "; ".join(results)
-            return line
+            # Re-check in case the hotkey landed during authorization.
+            if self._cancelled():
+                return None
+            try:
+                results = self._executor.execute_steps(plan.steps)
+            except Exception:
+                log.exception("Executing the plan failed")
+                return config.MSG_TOOL_FAILED
+            # Prefer actual tool results so system/LLM output (time, date,
+            # answers, notes) is spoken, falling back to the LLM's speech
+            # line when every result is empty.
+            joined = "; ".join(
+                str(r) for r in results if r is not None and str(r).strip()
+            )
+            if joined:
+                return joined
+            if isinstance(line, str) and line.strip():
+                return line
+            return None
+
         if decision == self._executor.AWAITING:
             # Confirmation pending: question already spoken, HUD panel shown.
             # Store the plan so the listening loop can continue after the
             # user answers yes/no by voice or button.
+            if self._cancelled():
+                try:
+                    self._executor.cancel_confirmation()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+                self.cancel_pending()
+                return None
             self._pending_plan = plan
             return None
+
         # Refusal (blocked or cancelled): speak the refusal message.
-        return decision
+        if isinstance(decision, str) and decision.strip():
+            return decision
+        return config.MSG_TOOL_FAILED
 
     def continue_after_confirmation(self, answer: str) -> str | None:
         """Continue a plan after the user answers a confirmation.
@@ -317,9 +430,27 @@ class _LlmWithExecutor:
             return None
         self._pending_plan = None
 
-        steps = plan.steps
-        speech_line = plan.speech
-        return self._executor.resolve_and_proceed(answer, steps, speech_line)
+        # If Jarvis was slept while the confirmation was open, do not
+        # execute anything even if a late answer arrives.
+        if self._sm is not None:
+            try:
+                if self._sm.get_state() != State.LISTENING:
+                    self._executor.cancel_confirmation()
+                    return None
+            except Exception:  # pragma: no cover - defensive
+                pass
+
+        try:
+            result = self._executor.resolve_and_proceed(
+                answer, plan.steps, plan.speech
+            )
+        except Exception:
+            log.exception("Resolving the confirmation failed")
+            return config.MSG_TOOL_FAILED
+
+        if isinstance(result, str) and result.strip():
+            return result
+        return None
 
 
 def main() -> None:
@@ -349,18 +480,44 @@ def main() -> None:
 
     # 3. Tool registry + LLM layer (provider from settings).
     registry = _build_registry()
-    provider = _build_llm_provider(registry, settings.llm_provider)
+    try:
+        provider = _build_llm_provider(registry, settings.llm_provider)
+    except Exception:
+        log.exception("LLM provider construction failed")
+        provider = _UnavailableProvider()
+        event_queue.put(
+            MessageEvent(config.MSG_INTERNAL_ERROR, slot="status", kind="error")
+        )
 
-    # 4. Services.
+    # 4. Services. Each can fail on a broken machine; degrade instead of
+    #    crashing so the user can still see what is wrong and fix it.
     logger = Logger(log_path=config.LOG_PATH)
     recognizer = GoogleRecognizer()
-    mic = MicrophoneSource(recognizer)
-    feedback = Feedback(logger=logger)
 
-    # Step 9: wire the timer manager so timers can speak and publish HUD alerts.
+    try:
+        mic = MicrophoneSource(recognizer)
+    except Exception as exc:
+        log.exception("Microphone unavailable at startup")
+        mic = UnavailableMicrophoneSource(str(exc))
+        event_queue.put(
+            MessageEvent(config.MSG_MIC_ERROR, slot="status", kind="error")
+        )
+
+    try:
+        feedback = Feedback(logger=logger)
+    except Exception:
+        log.exception("Voice output unavailable at startup")
+        feedback = NullFeedback()
+        event_queue.put(
+            MessageEvent(config.MSG_TTS_UNAVAILABLE, slot="status", kind="error")
+        )
+
+    # Step 9/12: wire the timer manager so timers can speak, publish HUD
+    # alerts and enter SPEAKING while listening.
     timer_manager.configure(
         feedback=feedback,
         publish=lambda event: event_queue.put(event),
+        state_machine=sm,
     )
 
     # LLM processor: interprets recognised speech, validates plans, and
@@ -383,7 +540,7 @@ def main() -> None:
         answer_queue=hud.answer_queue,
         state_machine=sm,
     )
-    llm_with_executor = _LlmWithExecutor(llm_processor, executor)
+    llm_with_executor = _LlmWithExecutor(llm_processor, executor, state_machine=sm)
 
     # Step 11: live provider swap when the settings window changes it.
     def _apply_provider(name: str) -> None:
@@ -407,12 +564,29 @@ def main() -> None:
         feedback=feedback,
         handler=handler,
         llm_processor=llm_with_executor,
+        answer_queue=hud.answer_queue,
     )
 
     # 6. Audio-cue callbacks wired to state-machine transitions.
-    sm.set_on_sleep(lambda: (feedback.play_sleep_cue(), feedback.cancel()))
+    def _on_sleep() -> None:
+        """Stop everything the hotkey should stop: cue, speech, pending work."""
+        try:
+            feedback.play_sleep_cue()
+        except Exception:  # pragma: no cover - never crash
+            log.warning("Sleep cue failed", exc_info=True)
+        try:
+            feedback.cancel()
+        except Exception:  # pragma: no cover - never crash
+            log.warning("Cancelling speech failed", exc_info=True)
+        llm_with_executor.cancel_pending()
+        executor.cancel_confirmation()
+
+    sm.set_on_sleep(_on_sleep)
     sm.set_on_wake(feedback.play_wake_cue)
     sm.set_on_error(feedback.play_error_cue)
+
+    # Let the voice-note tool discard a note if Jarvis was stopped mid-recording.
+    notes.configure(state_machine=sm)
 
     # 7. Step 11: setup wizard / settings window (gear icon).
     wizard = SetupWizard(
@@ -424,50 +598,123 @@ def main() -> None:
         apply_provider=_apply_provider,
     )
 
-    # 8. HUD close handler — shutdown order.
+    # 8. Last-resort crash reporting for the main thread, background
+    #    threads and Tk callbacks.
+    crash = CrashReporter(
+        publish=lambda event: event_queue.put(event),
+        feedback=feedback,
+        state_machine=sm,
+        log=log,
+    )
+    crash.install(hud.root)
+
+    # 9. HUD close handler — idempotent, each step guarded so one failure
+    #    cannot skip the rest of the shutdown.
+    loop_started = False
+    _closed = False
+
     def on_close() -> None:
-        wizard.close()
-        sm.unregister_hotkey()
-        loop.stop(timeout=5.0)
-        feedback.stop()
+        nonlocal _closed
+        if _closed:
+            return
+        _closed = True
+
+        steps = [
+            ("wizard", wizard.close),
+            ("confirmation", sm.clear_confirmation),
+            ("timers", timer_manager.shutdown),
+            ("hotkey", sm.unregister_hotkey),
+            ("loop", lambda: loop.stop(timeout=5.0) if loop_started else None),
+            ("feedback", feedback.stop),
+        ]
+        for label, step in steps:
+            try:
+                step()
+            except Exception:
+                log.exception("Shutdown step %r failed", label)
 
     hud.on_close = on_close
     hud.on_settings = wizard.open_settings
 
-    loop_started = False
-
-    # 9. Startup sequence, run on the main thread once the mainloop is up.
-    #    The wizard runs BEFORE the real hotkey is registered, so its
-    #    temporary hotkey test cannot conflict with the live one.
+    # 10. Startup sequence, run on the main thread once the mainloop is up.
+    #     The wizard runs BEFORE the real hotkey is registered, so its
+    #     temporary hotkey test cannot conflict with the live one.
     def _startup() -> None:
         nonlocal loop_started
         nonlocal settings
-        if loop_started:
+        if loop_started or _closed:
             return
-        if session_mode:
-            hotkey_ok = True
-            try:
-                sm.register_hotkey(settings.hotkey)
-            except RuntimeError as exc:
-                hotkey_ok = False
-                log.error("Hotkey registration failed: %s", exc)
-            results = wizard.session_self_check(hotkey_registered=hotkey_ok)
-            wizard.show_self_check(results)
-        else:
-            if wizard.is_first_run():
-                wizard.run_wizard()  # modal; skippable with a warning
-                # The wizard may have saved a new hotkey.
-                settings = settings_store.load()
-            try:
-                sm.register_hotkey(settings.hotkey)
-            except RuntimeError as exc:
-                log.error("Hotkey registration failed: %s", exc)
-                wizard.show_hotkey_registration_error(exc)
-        hud.set_hotkey_label(settings.hotkey)
-        loop.start()
-        loop_started = True
 
-    # 10. Show the HUD and run the tkinter main loop on the main thread.
+        # Hotkey: the only guaranteed stop mechanism, so fall back to the
+        # first alternative that registers.
+        try:
+            if session_mode:
+                hotkey = _register_hotkey_with_fallback(
+                    sm, settings_store, settings.hotkey
+                )
+                hotkey_ok = hotkey is not None
+                if not hotkey_ok:
+                    wizard.show_startup_error(
+                        "No hotkey could be registered. "
+                        "Open settings to choose another."
+                    )
+                results = wizard.session_self_check(hotkey_registered=hotkey_ok)
+                wizard.show_self_check(results)
+            else:
+                try:
+                    if wizard.is_first_run():
+                        wizard.run_wizard()  # modal; skippable with a warning
+                        # The wizard may have saved a new hotkey.
+                        settings = settings_store.load()
+                except Exception:
+                    log.exception("Setup wizard failed")
+
+                hotkey = _register_hotkey_with_fallback(
+                    sm, settings_store, settings.hotkey
+                )
+                if hotkey is None:
+                    wizard.show_hotkey_registration_error(
+                        RuntimeError("No hotkey could be registered.")
+                    )
+                elif hotkey != settings.hotkey:
+                    settings.hotkey = hotkey
+                    message = config.MSG_HOTKEY_FALLBACK.format(hotkey=hotkey)
+                    event_queue.put(
+                        MessageEvent(message, slot="status", kind="info")
+                    )
+                    try:
+                        feedback.speak(message)
+                    except Exception:  # pragma: no cover - never crash
+                        pass
+        except Exception:
+            log.exception("Startup sequence failed")
+            event_queue.put(
+                MessageEvent(config.MSG_INTERNAL_ERROR, slot="status", kind="error")
+            )
+            try:
+                sm.error_flash("Startup error")
+            except Exception:  # pragma: no cover - never crash
+                pass
+
+        try:
+            hud.set_hotkey_label(
+                settings.hotkey
+                if sm.is_hotkey_registered()
+                else "unavailable — open settings"
+            )
+        except Exception:
+            log.exception("Could not update the hotkey label")
+
+        try:
+            loop.start()
+            loop_started = True
+        except Exception:
+            log.exception("Could not start the listening loop")
+            event_queue.put(
+                MessageEvent(config.MSG_INTERNAL_ERROR, slot="status", kind="error")
+            )
+
+    # 11. Show the HUD and run the tkinter main loop on the main thread.
     hud.show()
     hud.root.after(50, _startup)
     hud.run()

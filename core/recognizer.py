@@ -12,6 +12,7 @@ from urllib.error import URLError
 
 import speech_recognition as sr
 
+import config
 from core.listener import CommandResult, ResultKind
 
 
@@ -36,6 +37,9 @@ class GoogleRecognizer(Recognizer):
 
     def __init__(self) -> None:
         self._recognizer = sr.Recognizer()
+        # Cap one recognition request so a black-holed connection cannot
+        # hang the listening loop indefinitely (Step 12 hardening).
+        self._recognizer.operation_timeout = config.RECOGNITION_TIMEOUT
 
     @property
     def _sr_recognizer(self) -> sr.Recognizer:

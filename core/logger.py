@@ -14,6 +14,12 @@ class Logger:
 
     def __init__(self, log_path: Path) -> None:
         self.log_path = log_path
+        # Create the app-data folder if it does not exist yet so the first
+        # command cycle is not silently lost. Never raise.
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
 
     def log(
         self,
@@ -35,6 +41,8 @@ class Logger:
             "latency_ms": latency_ms,
         }
         try:
+            # Re-create the folder if it was removed while the app was running.
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")
         except Exception:

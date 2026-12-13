@@ -112,6 +112,9 @@ class MicrophoneSource(Listener):
         self._mic = sr.Microphone()
         self._calibrated = False
         self._mic_error_reported = False
+        # Set by capture_audio() when the failure was the microphone itself
+        # (not just silence), so callers can tell the two apart.
+        self.last_capture_error = ""
 
         # Configure the underlying SpeechRecognition Recognizer.
         sr_recognizer = self._sr_recognizer()
@@ -268,9 +271,11 @@ class MicrophoneSource(Listener):
         normal command capture.
 
         Returns ``None`` if nothing was heard or the microphone failed;
-        the failure is logged, never raised.
+        the failure is logged, never raised. When the microphone itself
+        failed, ``last_capture_error`` is set so callers can report it.
         """
         sr_recognizer = self._sr_recognizer()
+        self.last_capture_error = ""
         listen_timeout = (
             listen_timeout if listen_timeout is not None else config.LISTEN_TIMEOUT
         )
@@ -287,8 +292,10 @@ class MicrophoneSource(Listener):
                     phrase_time_limit=phrase_time_limit,
                 )
         except sr.WaitTimeoutError:
+            # True silence: not an error.
             return None
         except Exception as exc:
+            self.last_capture_error = f"Microphone error: {exc}"
             log.warning("Audio capture failed: %s", exc)
             return None
 
@@ -328,6 +335,53 @@ class MicrophoneSource(Listener):
             sr_recognizer.energy_threshold = original_threshold
 
 
+class UnavailableMicrophoneSource(Listener):
+    """Mic-less fallback used when PyAudio or the device cannot be opened.
+
+    The app must still start when no microphone exists: the HUD, settings
+    and hotkey keep working, and every capture attempt returns a typed
+    MIC_ERROR so the user is told what is wrong instead of the app dying.
+    """
+
+    def __init__(self, reason: str = "Microphone unavailable.") -> None:
+        self._reason = reason or "Microphone unavailable."
+        self.last_capture_error = self._reason
+        self._calibrated = True
+
+    def get_command(
+        self,
+        listen_timeout: float | None = None,
+        phrase_time_limit: float | None = None,
+    ) -> CommandResult:
+        return CommandResult(
+            kind=ResultKind.MIC_ERROR,
+            text="",
+            error_detail=self._reason,
+        )
+
+    def capture_audio(
+        self,
+        listen_timeout: float | None = None,
+        phrase_time_limit: float | None = None,
+    ):
+        self.last_capture_error = self._reason
+        return None
+
+    def capture_confirmation(
+        self,
+        listen_timeout: float = 8.0,
+        phrase_time_limit: float = 10.0,
+    ) -> CommandResult:
+        return CommandResult(
+            kind=ResultKind.MIC_ERROR,
+            text="",
+            error_detail=self._reason,
+        )
+
+    def calibrate_noise(self, duration: float = 1.5) -> float:
+        raise RuntimeError(self._reason)
+
+
 class ListeningLoop:
     """Background loop that drives the listen -> transcribe -> publish cycle.
 
@@ -346,6 +400,7 @@ class ListeningLoop:
         feedback=None,
         handler=None,
         llm_processor=None,
+        answer_queue=None,
     ) -> None:
         import queue
 
@@ -356,10 +411,12 @@ class ListeningLoop:
         self._feedback = feedback
         self._handler = handler
         self._llm_processor = llm_processor
+        self._answer_queue = answer_queue
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._mic_error_reported = False  # Track MIC_ERROR state for publish-on-change
+        self._last_error_spoken = float("-inf")  # Throttle spoken loop-crash notices
 
         # Unblock the wake event whenever the state machine enters LISTENING.
         state_machine.set_on_listening(self._wake.set)
@@ -392,115 +449,206 @@ class ListeningLoop:
     def _run(self) -> None:
         """Main loop: wait for wake, capture, transcribe, publish, repeat.
 
+        Each iteration is guarded: an unexpected exception is logged,
+        reported to the HUD and survived instead of silently killing the
+        only capture thread.
+
         Known limitation: ``Microphone.listen()`` is blocking, so a sleep
         press during capture does not take effect until capture ends (at
         most about 10 to 15 s). When it does, the wake id has changed and
         the result is discarded silently; the mic is released right away.
-        Step 12 may refine this.
         """
         while not self._stop.is_set():
-            state = self._sm.get_state()
+            try:
+                self._run_once()
+            except Exception:
+                self._handle_loop_error()
 
-            # SLEEPING: block on wake event (zero CPU).
-            if state == State.SLEEPING:
-                self._wake.wait(timeout=0.1)
-                self._wake.clear()
-                # Hold off capture after wake so the wake cue isn't
-                # transcribed. Only applies when we were woken from SLEEPING.
-                if (
-                    self._sm.get_state() == State.LISTENING
-                    and self._feedback is not None
-                ):
-                    time.sleep(self._feedback.cue_duration() + 0.1)
-                continue
+    def _handle_loop_error(self) -> None:
+        """Report and recover from an unexpected listening-loop exception."""
+        log.exception("Unexpected error in the listening loop")
 
-            # Only LISTENING drives the capture cycle.
-            if state != State.LISTENING:
-                time.sleep(0.1)
-                continue
+        # Recover to LISTENING, but never wake a sleeping assistant.
+        self._sm.transition_if(State.PROCESSING, State.LISTENING, "Recovered from error")
+        self._sm.transition_if(State.SPEAKING, State.LISTENING, "Recovered from error")
 
-            # If a confirmation is pending, capture a voice yes/no answer
-            # instead of a normal command. This keeps the loop running (no
-            # freeze) while waiting for the user's answer. The confirmation
-            # popup is already shown on the HUD and the question already
-            # spoken by the executor.
-            confirmation = self._sm.get_confirmation()
-            if confirmation is not None:
-                self._handle_confirmation_capture()
-                continue
+        try:
+            self._queue.put(
+                MessageEvent(
+                    text=config.MSG_INTERNAL_ERROR,
+                    slot="status",
+                    kind="error",
+                )
+            )
+        except Exception:  # pragma: no cover - never crash
+            pass
 
-            # Atomically move LISTENING -> PROCESSING. If the hotkey moved
-            # us elsewhere first, skip this cycle.
-            if not self._sm.transition_if(State.LISTENING, State.PROCESSING):
-                continue
+        feedback_available = (
+            self._feedback is not None
+            and getattr(self._feedback, "available", True)
+        )
+        if feedback_available:
+            now = time.monotonic()
+            if now - self._last_error_spoken >= config.CRASH_SPEAK_COOLDOWN:
+                self._last_error_spoken = now
+                try:
+                    if self._sm.get_state() == State.LISTENING:
+                        if self._sm.transition_if(State.LISTENING, State.SPEAKING):
+                            self._feedback.speak(config.MSG_INTERNAL_ERROR)
+                    elif self._sm.get_state() == State.SLEEPING:
+                        # Mic is closed while sleeping, so a plain utterance
+                        # cannot be transcribed.
+                        self._feedback.speak(config.MSG_INTERNAL_ERROR)
+                except Exception:  # pragma: no cover - never crash
+                    pass
 
-            wake_id_before = self._sm.get_wake_id()
+        time.sleep(config.LOOP_ERROR_BACKOFF)
 
-            # Capture + transcribe (blocking, up to ~15 s).
-            result = self._mic.get_command()
+    def _run_once(self) -> None:
+        """Run one iteration of the listen -> transcribe -> publish cycle."""
+        state = self._sm.get_state()
 
-            # Race rule: if the hotkey slept the app during capture, the
-            # wake id changed. Discard the result silently.
-            if self._sm.get_wake_id() != wake_id_before:
-                continue
+        # SLEEPING: block on wake event (zero CPU).
+        if state == State.SLEEPING:
+            self._wake.wait(timeout=0.1)
+            self._wake.clear()
+            # Hold off capture after wake so the wake cue isn't
+            # transcribed. Only applies when we were woken from SLEEPING.
+            if (
+                self._sm.get_state() == State.LISTENING
+                and self._feedback is not None
+            ):
+                time.sleep(self._feedback.cue_duration() + 0.1)
+            return
 
-            # Race rule: if the state is no longer PROCESSING (hotkey
-            # moved it to SLEEPING), discard the result.
-            if self._sm.get_state() != State.PROCESSING:
-                continue
+        # Only LISTENING drives the capture cycle.
+        if state != State.LISTENING:
+            time.sleep(0.1)
+            return
 
-            # Handle the result: publishes the RecognitionEvent, returns the
-            # speakable line (subject to cooldown) or None.
-            line = self._handle_result(result)
+        # If a confirmation is pending, capture a voice yes/no answer
+        # instead of a normal command. This keeps the loop running (no
+        # freeze) while waiting for the user's answer.
+        confirmation = self._sm.get_confirmation()
+        if confirmation is not None:
+            self._handle_confirmation_capture()
+            return
 
-            if line is not None:
-                # Something to speak: CAS to SPEAKING, then speak. If the CAS
-                # fails (the user slept Jarvis mid-capture), do not speak at
-                # all.
-                if self._sm.transition_if(State.PROCESSING, State.SPEAKING):
-                    self._handler.commit(result.kind)
+        # Atomically move LISTENING -> PROCESSING. If the hotkey moved
+        # us elsewhere first, skip this cycle.
+        if not self._sm.transition_if(State.LISTENING, State.PROCESSING):
+            return
+
+        wake_id_before = self._sm.get_wake_id()
+
+        # Capture + transcribe (blocking, up to ~15 s).
+        result = self._mic.get_command()
+
+        # Race rule: if the hotkey slept the app during capture, the
+        # wake id changed. Discard the result silently.
+        if self._sm.get_wake_id() != wake_id_before:
+            return
+
+        # Race rule: if the state is no longer PROCESSING (hotkey
+        # moved it to SLEEPING), discard the result.
+        if self._sm.get_state() != State.PROCESSING:
+            return
+
+        # Handle the result: publishes the RecognitionEvent, returns the
+        # speakable line (subject to cooldown) or None.
+        line = self._handle_result(result)
+
+        # Empty or whitespace-only speech must not enter SPEAKING: the
+        # feedback worker would return immediately and never fire
+        # on_speech_finished, leaving the assistant stuck.
+        if isinstance(line, str) and not line.strip():
+            line = None
+
+        if line is not None:
+            # Mirror the final line (tool result, answer or error) on the
+            # HUD so the user sees what was spoken.
+            self._publish_status_line(line)
+
+        feedback_available = (
+            self._feedback is not None
+            and getattr(self._feedback, "available", True)
+        )
+
+        if line is not None and feedback_available:
+            # Something to speak: CAS to SPEAKING, then speak. If the CAS
+            # fails (the user slept Jarvis mid-capture), do not speak.
+            if self._sm.transition_if(State.PROCESSING, State.SPEAKING):
+                if self._handler is not None:
+                    try:
+                        self._handler.commit(result.kind)
+                    except Exception:  # pragma: no cover - never crash
+                        log.warning("Result handler commit failed", exc_info=True)
+                try:
                     self._feedback.speak(line)
-                # on_speech_finished (wired in __init__) handles the tail
-                # delay then returns SPEAKING -> LISTENING on the worker
-                # thread.
-            else:
-                # Nothing to speak: return to LISTENING straight away.
-                self._sm.transition_if(State.PROCESSING, State.LISTENING)
+                except Exception:  # pragma: no cover - never crash
+                    log.warning("Failed to speak the result", exc_info=True)
+                    self._sm.transition_if(State.SPEAKING, State.LISTENING)
+            # on_speech_finished (wired in __init__) handles the tail
+            # delay then returns SPEAKING -> LISTENING on the worker thread.
+        else:
+            # Nothing to speak (or no voice output): return to LISTENING.
+            self._sm.transition_if(State.PROCESSING, State.LISTENING)
 
-            # MIC_ERROR: back off 2 seconds so a dead mic doesn't hot-loop.
-            if result.kind == ResultKind.MIC_ERROR:
-                time.sleep(2.0)
+        # MIC_ERROR: back off so a dead mic doesn't hot-loop.
+        if result.kind == ResultKind.MIC_ERROR:
+            time.sleep(config.MIC_ERROR_BACKOFF)
+
+    @staticmethod
+    def _status_kind(text: str) -> str:
+        """Classify a final spoken line for HUD colouring."""
+        lowered = text.strip().lower()
+        error_prefixes = (
+            "error",
+            "refused",
+            "cancelled",
+            "i can't",
+            "i couldn't",
+            "i could not",
+            "i've reached",
+            "my api key",
+            "i need an api key",
+            "something went wrong",
+        )
+        return "error" if lowered.startswith(error_prefixes) else "info"
+
+    def _publish_status_line(self, text: str) -> None:
+        """Publish the final spoken line on the HUD status line."""
+        try:
+            self._queue.put(
+                MessageEvent(
+                    text=text,
+                    slot="status",
+                    kind=self._status_kind(text),
+                )
+            )
+        except Exception:  # pragma: no cover - never crash
+            pass
 
     def _handle_confirmation_capture(self) -> None:
-        """Capture a voice yes/no answer for a pending confirmation.
+        """Capture a voice or HUD-button yes/no answer for a confirmation.
 
-        Keeps listening until the user says "yes" or "no", or until the
-        confirmation timer expires (10 seconds). Silence does NOT count
-        as an answer — the confirmation stays open until the user speaks
-        or the timeout fires. The app never freezes during this; the loop
-        keeps running and the hotkey still works.
+        Keeps listening until the user answers, presses a button, says no,
+        or the state-machine timer expires. Silence does NOT count as an
+        answer. The hotkey can sleep Jarvis at any point: then the
+        confirmation is cleared, the pending plan is cancelled, and
+        nothing executes.
 
-        Resolves the confirmation via
-        :meth:`_LlmWithExecutor.continue_after_confirmation` and speaks
-        the resulting line (plan result or refusal).
+        Every failure (microphone, service, unexpected) aborts safely.
+        The timeout speaks a clear line instead of resolving silently.
+        This method never raises.
         """
         confirmation = self._sm.get_confirmation()
         if confirmation is None:
             return
         resolve_event = confirmation["resolve_event"]
 
-        # Tell the user Jarvis is listening for their voice answer, and
-        # play a listening cue so they know when to speak.
-        try:
-            self._queue.put(
-                MessageEvent(
-                    "Listening for yes or no...",
-                    slot="status",
-                    kind="info",
-                )
-            )
-        except Exception:  # pragma: no cover - never crash
-            pass
+        # Tell the user Jarvis is listening for their voice answer.
+        self._publish_status_line("Listening for yes or no...")
 
         if self._feedback is not None:
             try:
@@ -512,50 +660,149 @@ class ListeningLoop:
         # by the microphone when we start listening.
         time.sleep(1.0)
 
-        # Keep capturing until the user answers yes/no or the timer expires.
         answer: str | None = None
-        while not resolve_event.is_set() and answer is None:
-            # Race rule: if the hotkey slept the app during capture, discard.
-            if self._sm.get_state() == State.SLEEPING:
-                self._sm.clear_confirmation()
-                return
+        service_failures = 0
 
-            result = self._mic.capture_confirmation(listen_timeout=4.0, phrase_time_limit=6.0)
+        try:
+            while answer is None and not resolve_event.is_set():
+                if self._stop.is_set():
+                    return
 
-            if result.kind == ResultKind.SPEECH:
-                log.info("Confirmation capture heard: %s", result.text)
-                matched = match_answer(result.text)
-                if matched == "yes":
-                    answer = "yes"
-                    # Don't resolve here — resolve_and_proceed() handles it.
-                    # Just break the loop so we can proceed.
-                elif matched == "no":
-                    answer = "no"
-                # Unclear speech -> keep listening; silence -> keep listening.
+                state = self._sm.get_state()
+                if state == State.SLEEPING:
+                    # Hotkey slept Jarvis: cancel everything, execute nothing.
+                    self._sm.clear_confirmation()
+                    self._publish_confirmation_cleared()
+                    self._cancel_pending_plan()
+                    return
+                if state != State.LISTENING:
+                    # ERROR flash or another transient state: wait briefly.
+                    time.sleep(0.1)
+                    continue
 
-        # If the timer expired without a voice answer, treat as no.
-        if answer is None:
-            answer = "no"
+                # HUD buttons first so a click is not delayed by a capture.
+                button_answer = self._read_button_answer()
+                if button_answer is not None:
+                    answer = button_answer
+                    break
 
-        # Resolve the confirmation and get the line to speak.
+                result = self._mic.capture_confirmation(
+                    listen_timeout=4.0, phrase_time_limit=6.0
+                )
+
+                if result.kind == ResultKind.SPEECH:
+                    log.info("Confirmation capture heard: %s", result.text)
+                    matched = match_answer(result.text)
+                    if matched in ("yes", "no"):
+                        answer = matched
+                    # Unclear speech -> keep listening.
+                elif result.kind == ResultKind.SILENCE:
+                    pass
+                elif result.kind == ResultKind.MIC_ERROR:
+                    self._abort_confirmation(config.MSG_MIC_ERROR)
+                    return
+                elif result.kind == ResultKind.SERVICE_FAILURE:
+                    service_failures += 1
+                    if service_failures >= 2:
+                        self._abort_confirmation(config.MSG_SERVICE_FAILURE)
+                        return
+                # UNINTELLIGIBLE -> keep listening.
+
+                # A button answer may have arrived while the capture blocked.
+                if answer is None:
+                    button_answer = self._read_button_answer()
+                    if button_answer is not None:
+                        answer = button_answer
+                        break
+        except Exception:
+            log.exception("Confirmation capture failed")
+            self._abort_confirmation(config.MSG_INTERNAL_ERROR)
+            return
+
         line: str | None = None
-        if self._llm_processor is not None:
+        if answer is None:
+            # The state-machine timer resolved the confirmation as "no"
+            # without a voice or button answer: this is a timeout.
+            self._cancel_pending_plan()
+            line = config.MSG_CONFIRM_TIMEOUT
+        elif self._llm_processor is not None:
             try:
                 line = self._llm_processor.continue_after_confirmation(answer)
             except Exception:  # pragma: no cover - never crash
                 log.exception("Failed to continue after confirmation")
+                line = config.MSG_TOOL_FAILED
 
         # Hide the HUD confirmation panel.
+        self._publish_confirmation_cleared()
+
+        if isinstance(line, str) and line.strip():
+            self._publish_status_line(line)
+            feedback_available = (
+                self._feedback is not None
+                and getattr(self._feedback, "available", True)
+            )
+            if feedback_available and self._sm.transition_if(
+                State.LISTENING, State.SPEAKING
+            ):
+                try:
+                    self._feedback.speak(line)
+                except Exception:  # pragma: no cover - never crash
+                    log.warning("Failed to speak confirmation result", exc_info=True)
+                    self._sm.transition_if(State.SPEAKING, State.LISTENING)
+        # If line is None, stay in LISTENING.
+
+    def _read_button_answer(self) -> str | None:
+        """Return "yes"/"no" from the HUD answer queue, or None if empty."""
+        if self._answer_queue is None:
+            return None
+        try:
+            value = self._answer_queue.get_nowait()
+        except Exception:  # queue.Empty (and anything else)
+            return None
+        if value == "yes":
+            return "yes"
+        if value in ("no", "cancelled"):
+            return "no"
+        return None
+
+    def _publish_confirmation_cleared(self) -> None:
+        """Hide the HUD confirmation panel. Never raises."""
         try:
             self._queue.put(ConfirmClearedEvent())
         except Exception:  # pragma: no cover - never crash
             pass
 
-        if line is not None:
-            # Speak the result (plan execution result or refusal).
-            if self._sm.transition_if(State.LISTENING, State.SPEAKING):
-                self._feedback.speak(line)
-        # If line is None, stay in LISTENING.
+    def _cancel_pending_plan(self) -> None:
+        """Drop the plan awaiting confirmation. Never raises."""
+        cancel = getattr(self._llm_processor, "cancel_pending", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:  # pragma: no cover - defensive
+                log.warning("Failed to cancel the pending plan", exc_info=True)
+
+    def _abort_confirmation(self, message: str) -> None:
+        """Clear a confirmation without executing, hide and speak a line."""
+        try:
+            self._sm.clear_confirmation()
+        except Exception:  # pragma: no cover - defensive
+            pass
+        self._publish_confirmation_cleared()
+        self._cancel_pending_plan()
+        self._publish_status_line(message)
+
+        feedback_available = (
+            self._feedback is not None
+            and getattr(self._feedback, "available", True)
+        )
+        if feedback_available and self._sm.transition_if(
+            State.LISTENING, State.SPEAKING
+        ):
+            try:
+                self._feedback.speak(message)
+            except Exception:  # pragma: no cover - never crash
+                log.warning("Failed to speak confirmation abort", exc_info=True)
+                self._sm.transition_if(State.SPEAKING, State.LISTENING)
 
     def _handle_result(self, result: CommandResult):
         """Publish and log a recognition result.
@@ -568,9 +815,20 @@ class ListeningLoop:
         nothing should be spoken.
         """
         if result.kind == ResultKind.MIC_ERROR:
-            if not self._mic_error_reported:
-                self._mic_error_reported = True
+            first = not self._mic_error_reported
+            self._mic_error_reported = True
+            if first:
                 self._publish_result(result)
+                # Route the first failure through the result handler so the
+                # microphone message is spoken (subject to its cooldown) and
+                # shown on the HUD. Retries stay silent to avoid spam.
+                if self._handler is not None:
+                    try:
+                        return self._handler.handle(result)
+                    except Exception:  # pragma: no cover - defensive
+                        log.warning(
+                            "Result handler failed on MIC_ERROR", exc_info=True
+                        )
             return None
 
         # Mic recovered (or was never in error): clear the flag.

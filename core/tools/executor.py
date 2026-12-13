@@ -30,6 +30,7 @@ Usage
 """
 
 import logging
+import queue
 
 import config
 from core.state_machine import ConfirmEvent, ConfirmClearedEvent
@@ -155,6 +156,10 @@ class Executor:
         :meth:`resolve_and_proceed`. HUD buttons can also resolve via
         the answer queue (handled by the listening loop).
         """
+        # Discard button answers left over from an earlier confirmation so a
+        # stale click can never answer this question.
+        self._drain_answers()
+
         if self._publish is not None:
             try:
                 self._publish(
@@ -177,6 +182,18 @@ class Executor:
                 self._sm.set_confirmation(question, config.CONFIRM_DEFAULT_TIMEOUT)
             except Exception:  # pragma: no cover - never crash
                 log.warning("Failed to set pending confirmation", exc_info=True)
+
+    def _drain_answers(self) -> None:
+        """Discard queued HUD button answers from a previous confirmation."""
+        if self._answer_queue is None:
+            return
+        while True:
+            try:
+                self._answer_queue.get_nowait()
+            except queue.Empty:
+                return
+            except Exception:  # pragma: no cover - defensive
+                return
 
     # ------------------------------------------------------------------
     # Resolution: called by the listening loop after voice/button answer
@@ -219,11 +236,33 @@ class Executor:
             # Return the actual tool results so failures are spoken,
             # not the LLM's pre-written confirmation question.
             if results:
-                return "; ".join(results)
-            return speech_line
+                joined = "; ".join(
+                    str(r) for r in results if r is not None and str(r).strip()
+                )
+                if joined:
+                    return joined
+            if isinstance(speech_line, str) and speech_line.strip():
+                return speech_line
+            return None
         else:
             log.info("Confirmation answered no; refusing.")
             return self.REFUSE_CANCELLED
+
+    def cancel_confirmation(self) -> None:
+        """Clear any pending confirmation and hide the HUD panel.
+
+        Safe to call from any thread; never raises.
+        """
+        if self._sm is not None:
+            try:
+                self._sm.clear_confirmation()
+            except Exception:  # pragma: no cover - never crash
+                log.warning("Failed to clear pending confirmation", exc_info=True)
+        if self._publish is not None:
+            try:
+                self._publish(ConfirmClearedEvent())
+            except Exception:  # pragma: no cover - never crash
+                pass
 
     # ------------------------------------------------------------------
     # Execution
@@ -260,7 +299,11 @@ class Executor:
         try:
             result = tool.handler(arguments)
             log.info("Tool %s executed: %s", tool_name, result)
+            if result is None:
+                return ""
             return str(result)
         except Exception as exc:  # pragma: no cover - defensive
+            # Keep the technical detail in the log; speak a short line.
             log.exception("Tool %s raised: %s", tool_name, exc)
-            return f"Error: {tool_name} failed ({exc})."
+            spoken_name = tool_name.replace("_", " ")
+            return f"Error: {spoken_name} failed. Check the log for details."

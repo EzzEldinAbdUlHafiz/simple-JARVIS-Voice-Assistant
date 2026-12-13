@@ -118,6 +118,15 @@ def _classify_error(exc: Exception) -> LLMError:
     return NetworkError()
 
 
+def classify_error(exc: Exception) -> LLMError:
+    """Public wrapper around :func:`_classify_error` for other tools.
+
+    Lets the ``answer`` tool reuse the same distinct spoken messages as the
+    main LLM layer instead of leaking raw exception text.
+    """
+    return _classify_error(exc)
+
+
 def test_api_key(api_key: str, model_name: str | None = None) -> tuple[bool, str]:
     """Send one tiny request to verify an API key.
 

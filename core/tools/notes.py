@@ -22,6 +22,17 @@ from core.recognizer import GoogleRecognizer
 
 log = logging.getLogger(__name__)
 
+# Optional state machine (wired by main) so a note is discarded if the user
+# stops Jarvis while it is recording.
+_state_machine = None
+
+
+def configure(state_machine=None) -> None:
+    """Wire the state machine so recording can be cancelled by the hotkey."""
+    global _state_machine
+    _state_machine = state_machine
+
+
 # Folder for saved notes: a "voice notes" folder in the project directory.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 NOTES_DIR = PROJECT_ROOT / "voice notes"
@@ -40,6 +51,15 @@ def voice_note(arguments: dict) -> str:
 
     Returns a spoken-ready confirmation. Never raises.
     """
+    state_before = None
+    wake_id_before = None
+    if _state_machine is not None:
+        try:
+            state_before = _state_machine.get_state()
+            wake_id_before = _state_machine.get_wake_id()
+        except Exception:  # pragma: no cover - defensive
+            state_before = None
+
     try:
         mic = MicrophoneSource(GoogleRecognizer())
         audio = mic.capture_audio(
@@ -50,7 +70,20 @@ def voice_note(arguments: dict) -> str:
         log.exception("Failed to set up voice note recording")
         return f"Error: I couldn't record your note ({exc})."
 
+    # If the hotkey stopped Jarvis during the blocking capture, do not save.
+    if _state_machine is not None and state_before is not None:
+        try:
+            if (
+                _state_machine.get_wake_id() != wake_id_before
+                or _state_machine.get_state() != state_before
+            ):
+                return "Cancelled."
+        except Exception:  # pragma: no cover - defensive
+            pass
+
     if audio is None:
+        if getattr(mic, "last_capture_error", ""):
+            return config.MSG_MIC_ERROR
         return "I didn't hear anything. Your note was not saved."
     if not audio.frame_data:
         return "Your note was empty. Nothing was saved."

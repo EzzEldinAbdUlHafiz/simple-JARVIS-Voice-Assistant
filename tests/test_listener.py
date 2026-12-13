@@ -1,22 +1,26 @@
 """Unit tests for the microphone source and listening loop (mocked, no real mic)."""
 
 import json
+import queue
 import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import speech_recognition as sr
+import pytest
 
 import config
 from core.listener import (
     CommandResult,
     ListeningLoop,
+    MessageEvent,
     MicrophoneSource,
     RecognitionEvent,
     ResultKind,
+    UnavailableMicrophoneSource,
 )
-from core.state_machine import State, StateMachine
+from core.state_machine import ConfirmClearedEvent, State, StateMachine
 
 
 # -----------------------------------------------------------------------
@@ -366,3 +370,352 @@ def test_mic_error_cleared_on_recovery(tmp_path) -> None:
     assert result.kind == ResultKind.SPEECH
     loop._handle_result(result)
     assert loop._mic_error_reported is False  # cleared on recovery
+
+
+# -----------------------------------------------------------------------
+# Step 12: degraded microphone, MIC_ERROR speech and loop resilience
+# -----------------------------------------------------------------------
+
+
+def test_unavailable_microphone_returns_mic_error() -> None:
+    """The no-mic fallback reports typed errors instead of raising."""
+    mic = UnavailableMicrophoneSource("No input device")
+
+    result = mic.get_command()
+    assert result.kind == ResultKind.MIC_ERROR
+    assert "No input device" in result.error_detail
+
+    confirmation = mic.capture_confirmation()
+    assert confirmation.kind == ResultKind.MIC_ERROR
+
+    assert mic.capture_audio() is None
+    assert "No input device" in mic.last_capture_error
+
+    with pytest.raises(RuntimeError):
+        mic.calibrate_noise()
+
+
+def test_capture_audio_records_last_error(tmp_path) -> None:
+    """A hardware failure sets last_capture_error; silence does not."""
+    mic = _make_mic(tmp_path)
+
+    with patch.object(
+        mic._sr_recognizer(), "listen", side_effect=OSError("unplugged")
+    ):
+        assert mic.capture_audio() is None
+    assert "unplugged" in mic.last_capture_error
+
+    with patch.object(
+        mic._sr_recognizer(), "listen", side_effect=sr.WaitTimeoutError()
+    ):
+        assert mic.capture_audio() is None
+    assert mic.last_capture_error == ""
+
+
+def test_mic_error_is_spoken_once() -> None:
+    """The first MIC_ERROR returns a spoken line; retries stay silent."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    _drain_queue(sm.event_queue)
+
+    mic = MagicMock(spec=MicrophoneSource)
+    mic.get_command.return_value = CommandResult(
+        kind=ResultKind.MIC_ERROR, error_detail="dead"
+    )
+
+    class _Handler:
+        def __init__(self):
+            self.handled = []
+
+        def handle(self, result):
+            self.handled.append(result)
+            return config.MSG_MIC_ERROR
+
+        def commit(self, kind):
+            pass
+
+    handler = _Handler()
+    loop = ListeningLoop(sm, mic, sm.event_queue, handler=handler)
+
+    assert loop._handle_result(mic.get_command()) == config.MSG_MIC_ERROR
+    assert len(handler.handled) == 1
+
+    assert loop._handle_result(mic.get_command()) is None
+    assert len(handler.handled) == 1
+
+
+def test_run_survives_iteration_exception_and_recovers(monkeypatch) -> None:
+    """One unexpected exception must not kill the listening thread."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    sm.transition(State.PROCESSING, "command")
+    _drain_queue(sm.event_queue)
+
+    mic = MagicMock(spec=MicrophoneSource)
+    loop = ListeningLoop(sm, mic, sm.event_queue)
+
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        loop._stop.set()
+
+    monkeypatch.setattr(loop, "_run_once", flaky)
+    monkeypatch.setattr("core.listener.time.sleep", lambda *a, **k: None)
+
+    loop._run()
+
+    assert calls["n"] >= 2
+    assert sm.get_state() == State.LISTENING
+    events = _drain_queue(sm.event_queue)
+    assert any(
+        isinstance(e, MessageEvent) and e.kind == "error" for e in events
+    )
+
+
+def test_loop_does_not_enter_speaking_without_feedback() -> None:
+    """With no TTS, the final line is still shown but SPEAKING is skipped."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    _drain_queue(sm.event_queue)
+
+    mic = MagicMock(spec=MicrophoneSource)
+    mic.get_command.return_value = CommandResult(
+        kind=ResultKind.SPEECH, text="hi", latency_ms=5
+    )
+
+    class _Handler:
+        def handle(self, result):
+            return "Hello there."
+
+        def commit(self, kind):
+            pass
+
+    loop = ListeningLoop(sm, mic, sm.event_queue, handler=_Handler())
+    loop._run_once()
+
+    assert sm.get_state() == State.LISTENING
+    events = _drain_queue(sm.event_queue)
+    assert any(
+        isinstance(e, MessageEvent) and e.text == "Hello there." for e in events
+    )
+
+
+def test_empty_line_does_not_stick_in_speaking() -> None:
+    """An empty result must not enter SPEAKING (it would never finish)."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    _drain_queue(sm.event_queue)
+
+    mic = MagicMock(spec=MicrophoneSource)
+    mic.get_command.return_value = CommandResult(
+        kind=ResultKind.SPEECH, text="hi", latency_ms=5
+    )
+
+    class _Feedback:
+        available = True
+
+        def __init__(self):
+            self.spoken = []
+
+        def speak(self, text):
+            self.spoken.append(text)
+
+        def cue_duration(self):
+            return 0.0
+
+    class _Handler:
+        def handle(self, result):
+            return "   "
+
+        def commit(self, kind):
+            pass
+
+    feedback = _Feedback()
+    loop = ListeningLoop(
+        sm, mic, sm.event_queue, feedback=feedback, handler=_Handler()
+    )
+    loop._run_once()
+
+    assert sm.get_state() == State.LISTENING
+    assert feedback.spoken == []
+
+
+# -----------------------------------------------------------------------
+# Step 12: confirmation buttons, timeout and abort paths
+# -----------------------------------------------------------------------
+
+
+def _patch_fast_sleep(monkeypatch) -> None:
+    """Keep confirmation tests fast without busy-spinning."""
+    monkeypatch.setattr(
+        "core.listener.time.sleep",
+        lambda *a, **k: threading.Event().wait(0.005),
+    )
+
+
+class _ConfirmProcessor:
+    """Fake _LlmWithExecutor for confirmation tests."""
+
+    def __init__(self, line="Done."):
+        self.line = line
+        self.answers = []
+        self.cancelled = 0
+
+    def continue_after_confirmation(self, answer):
+        self.answers.append(answer)
+        return self.line
+
+    def cancel_pending(self):
+        self.cancelled += 1
+
+
+class _ConfirmFeedback:
+    """Fake feedback that records spoken lines."""
+
+    available = True
+
+    def __init__(self):
+        self.spoken = []
+        self.on_speech_finished = None
+
+    def speak(self, text):
+        self.spoken.append(text)
+
+    def play_wake_cue(self):
+        pass
+
+    def cue_duration(self):
+        return 0.0
+
+
+def _confirmation_loop(sm, mic, processor, feedback, answer_queue=None):
+    return ListeningLoop(
+        sm,
+        mic,
+        sm.event_queue,
+        feedback=feedback,
+        llm_processor=processor,
+        answer_queue=answer_queue,
+    )
+
+
+def test_confirmation_button_yes_resolves_and_speaks(monkeypatch) -> None:
+    """A HUD Yes click resolves the confirmation without capturing audio."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    sm.set_confirmation("Close notepad?", 5.0)
+    _drain_queue(sm.event_queue)
+
+    answers = queue.Queue()
+    answers.put("yes")
+    mic = MagicMock(spec=MicrophoneSource)
+    processor = _ConfirmProcessor("Closed notepad.")
+    feedback = _ConfirmFeedback()
+    loop = _confirmation_loop(sm, mic, processor, feedback, answers)
+    _patch_fast_sleep(monkeypatch)
+
+    loop._handle_confirmation_capture()
+
+    assert processor.answers == ["yes"]
+    assert feedback.spoken == ["Closed notepad."]
+    mic.capture_confirmation.assert_not_called()
+    events = _drain_queue(sm.event_queue)
+    assert any(isinstance(e, ConfirmClearedEvent) for e in events)
+
+
+def test_confirmation_button_cancelled_is_no(monkeypatch) -> None:
+    """A HUD Cancel/No click resolves the confirmation as no."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    sm.set_confirmation("Close notepad?", 5.0)
+    _drain_queue(sm.event_queue)
+
+    answers = queue.Queue()
+    answers.put("cancelled")
+    mic = MagicMock(spec=MicrophoneSource)
+    processor = _ConfirmProcessor("Cancelled. I won't do that.")
+    feedback = _ConfirmFeedback()
+    loop = _confirmation_loop(sm, mic, processor, feedback, answers)
+    _patch_fast_sleep(monkeypatch)
+
+    loop._handle_confirmation_capture()
+
+    assert processor.answers == ["no"]
+    mic.capture_confirmation.assert_not_called()
+
+
+def test_confirmation_timeout_speaks_and_does_not_execute(monkeypatch) -> None:
+    """Silence until the timer fires speaks the timeout line and cancels."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    sm.set_confirmation("Close notepad?", 0.05)
+    _drain_queue(sm.event_queue)
+
+    mic = MagicMock(spec=MicrophoneSource)
+    mic.capture_confirmation.return_value = CommandResult(kind=ResultKind.SILENCE)
+    processor = _ConfirmProcessor()
+    feedback = _ConfirmFeedback()
+    loop = _confirmation_loop(sm, mic, processor, feedback)
+    _patch_fast_sleep(monkeypatch)
+
+    loop._handle_confirmation_capture()
+
+    assert processor.answers == []          # nothing executed
+    assert processor.cancelled >= 1         # pending plan dropped
+    assert feedback.spoken == [config.MSG_CONFIRM_TIMEOUT]
+    assert sm.get_confirmation() is None
+    events = _drain_queue(sm.event_queue)
+    assert any(isinstance(e, ConfirmClearedEvent) for e in events)
+
+
+def test_confirmation_mic_error_aborts(monkeypatch) -> None:
+    """A dead microphone aborts the confirmation without executing."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    sm.set_confirmation("Close notepad?", 5.0)
+    _drain_queue(sm.event_queue)
+
+    mic = MagicMock(spec=MicrophoneSource)
+    mic.capture_confirmation.return_value = CommandResult(
+        kind=ResultKind.MIC_ERROR, error_detail="dead"
+    )
+    processor = _ConfirmProcessor()
+    feedback = _ConfirmFeedback()
+    loop = _confirmation_loop(sm, mic, processor, feedback)
+    _patch_fast_sleep(monkeypatch)
+
+    loop._handle_confirmation_capture()
+
+    assert processor.answers == []
+    assert processor.cancelled == 1
+    assert config.MSG_MIC_ERROR in feedback.spoken
+    assert sm.get_confirmation() is None
+
+
+def test_confirmation_sleep_clears_without_executing(monkeypatch) -> None:
+    """A hotkey sleep during the capture cancels the plan, not executes it."""
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    sm.set_confirmation("Close notepad?", 5.0)
+    _drain_queue(sm.event_queue)
+
+    def _sleep_then_silence(**kwargs):
+        sm.transition(State.SLEEPING, "hotkey")
+        return CommandResult(kind=ResultKind.SILENCE)
+
+    mic = MagicMock(spec=MicrophoneSource)
+    mic.capture_confirmation.side_effect = _sleep_then_silence
+    processor = _ConfirmProcessor()
+    feedback = _ConfirmFeedback()
+    loop = _confirmation_loop(sm, mic, processor, feedback)
+    _patch_fast_sleep(monkeypatch)
+
+    loop._handle_confirmation_capture()
+
+    assert processor.answers == []
+    assert processor.cancelled == 1
+    assert sm.get_state() == State.SLEEPING
+    assert sm.get_confirmation() is None

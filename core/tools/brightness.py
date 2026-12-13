@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 
+import config
+
 log = logging.getLogger(__name__)
 
 
@@ -31,12 +33,13 @@ def set_brightness(arguments: dict) -> str:
     try:
         import screen_brightness_control as sbc
     except Exception as exc:  # pragma: no cover - dependency missing
-        return f"Error: brightness control unavailable ({exc})."
+        log.warning("Brightness control unavailable: %s", exc)
+        return config.MSG_BRIGHTNESS_UNSUPPORTED
 
     try:
         sbc.set_brightness(percentage)
         log.info("Set brightness to %d%%", percentage)
         return f"Brightness set to {percentage} percent."
-    except Exception as exc:  # pragma: no cover - hardware may not support it
+    except Exception:  # pragma: no cover - hardware may not support it
         log.exception("Failed to set brightness")
-        return f"Error: could not set brightness ({exc})."
+        return config.MSG_BRIGHTNESS_UNSUPPORTED

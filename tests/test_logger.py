@@ -33,6 +33,18 @@ def test_logger_writes_and_reads_back_entry(tmp_path: Path) -> None:
     assert record["latency_ms"] == 123
 
 
+def test_logger_creates_missing_parent_directory(tmp_path: Path) -> None:
+    """A nested log path is created instead of silently losing the record."""
+    log_path = tmp_path / "missing" / "nested" / "commands.jsonl"
+    logger = Logger(log_path)
+
+    logger.log("hello", "", [], "safe", "ok", 1)
+
+    assert log_path.exists()
+    lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+
+
 def test_logger_appends_multiple_entries(tmp_path: Path) -> None:
     """Multiple calls append multiple lines, one JSON object per cycle."""
     log_path = tmp_path / "commands.jsonl"

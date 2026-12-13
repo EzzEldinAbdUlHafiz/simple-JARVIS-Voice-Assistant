@@ -91,3 +91,72 @@ def test_timer_fires_speak_and_publish():
     time.sleep(1.0)
     assert ("speak", "wake up") in calls
     assert any(c[0] == "publish" and c[1] == "wake up" for c in calls)
+
+
+# ---------------------------------------------------------------------------
+# Step 12: SPEAKING transition, sleeping behaviour and shutdown
+# ---------------------------------------------------------------------------
+
+def _make_record(message="Wake up"):
+    return timers._TimerRecord(
+        id=1,
+        minutes=0.01,
+        message=message,
+        start_time=time.monotonic(),
+        thread=None,
+    )
+
+
+def test_fire_transitions_listening_to_speaking():
+    """A timer firing while LISTENING enters SPEAKING before speaking."""
+    from core.state_machine import State, StateMachine
+
+    _reset()
+    spoken = []
+
+    class _Feedback:
+        available = True
+
+        def speak(self, text):
+            spoken.append(text)
+
+    sm = StateMachine(debounce_seconds=0)
+    sm.transition(State.LISTENING, "wake")
+    timer_manager.configure(feedback=_Feedback(), publish=None, state_machine=sm)
+
+    timer_manager._fire(_make_record())
+
+    assert sm.get_state() == State.SPEAKING
+    assert spoken == ["Wake up"]
+
+
+def test_fire_speaks_while_sleeping_without_state_change():
+    """A timer firing while SLEEPING speaks but stays asleep (mic closed)."""
+    from core.state_machine import State, StateMachine
+
+    _reset()
+    spoken = []
+
+    class _Feedback:
+        available = True
+
+        def speak(self, text):
+            spoken.append(text)
+
+    sm = StateMachine(debounce_seconds=0)  # SLEEPING
+    timer_manager.configure(feedback=_Feedback(), publish=None, state_machine=sm)
+
+    timer_manager._fire(_make_record())
+
+    assert sm.get_state() == State.SLEEPING
+    assert spoken == ["Wake up"]
+
+
+def test_shutdown_clears_timers():
+    """Shutdown marks every running timer cancelled and clears the map."""
+    _reset()
+    timer_manager._timers[1] = _make_record()
+
+    timer_manager.shutdown()
+
+    assert timer_manager._timers == {}

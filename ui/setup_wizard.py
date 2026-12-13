@@ -289,6 +289,15 @@ class SetupWizard:
         except Exception:
             log.warning("Could not show hotkey error dialog: %s", exc)
 
+    def show_startup_error(self, message: str) -> None:
+        """Show a non-fatal startup warning with the HUD as parent."""
+        try:
+            messagebox.showwarning(
+                "JARVIS startup", message, parent=self.hud.root
+            )
+        except Exception:
+            log.warning("Could not show startup warning: %s", message)
+
 
 # ---------------------------------------------------------------------------
 # Window

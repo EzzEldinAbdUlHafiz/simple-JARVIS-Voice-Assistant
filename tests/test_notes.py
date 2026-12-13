@@ -2,6 +2,7 @@
 
 import pytest
 
+import config
 import core.tools.notes as notes
 
 
@@ -148,3 +149,63 @@ def test_two_notes_in_one_second_do_not_overwrite(monkeypatch, tmp_path) -> None
         "voice_note_20261213_120000.mp3",
         "voice_note_20261213_120000_1.mp3",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Step 12: microphone failures and hotkey cancellation
+# ---------------------------------------------------------------------------
+
+def test_voice_note_mic_capture_failure_says_mic_error(monkeypatch, tmp_path) -> None:
+    """A dead microphone is reported distinctly from silence."""
+    monkeypatch.setattr(notes, "NOTES_DIR", tmp_path / "notes")
+
+    class _DeadMic:
+        last_capture_error = "Microphone error: unplugged"
+
+        def capture_audio(self, listen_timeout=None, phrase_time_limit=None):
+            return None
+
+    monkeypatch.setattr(notes, "MicrophoneSource", lambda r: _DeadMic())
+
+    assert notes.voice_note({}) == config.MSG_MIC_ERROR
+
+
+def test_voice_note_cancelled_after_sleep_is_not_saved(monkeypatch, tmp_path) -> None:
+    """A note recorded after the hotkey stopped Jarvis is discarded."""
+    monkeypatch.setattr(notes, "NOTES_DIR", tmp_path / "notes")
+
+    class _FakeStateMachine:
+        def __init__(self):
+            self.state = "processing"
+            self.wake = 1
+
+        def get_state(self):
+            return self.state
+
+        def get_wake_id(self):
+            return self.wake
+
+    sm = _FakeStateMachine()
+    notes.configure(state_machine=sm)
+
+    class _SleepingMic:
+        def capture_audio(self, listen_timeout=None, phrase_time_limit=None):
+            sm.state = "listening"
+            sm.wake += 1
+            return _FakeAudio()
+
+    monkeypatch.setattr(notes, "MicrophoneSource", lambda r: _SleepingMic())
+    saved = []
+    monkeypatch.setattr(
+        notes, "_save_note", lambda audio: saved.append(audio) or "Saved"
+    )
+
+    try:
+        result = notes.voice_note({})
+    finally:
+        notes.configure(state_machine=None)
+
+    assert result == "Cancelled."
+    assert saved == []
+    notes_dir = tmp_path / "notes"
+    assert not notes_dir.exists() or not any(notes_dir.iterdir())

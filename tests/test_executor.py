@@ -299,3 +299,64 @@ def test_executor_empty_steps():
     registry = _make_registry()
     executor, _ = _make_executor(registry)
     assert executor.authorize([]) == "proceed"
+
+
+# ---------------------------------------------------------------------------
+# Step 12: confirmation cleanup and sanitized failures
+# ---------------------------------------------------------------------------
+
+def test_cancel_confirmation_hides_panel() -> None:
+    """cancel_confirmation clears the pending confirmation and hides the HUD."""
+    from core.state_machine import ConfirmClearedEvent
+
+    registry = _make_registry()
+    sm = StateMachine()
+    executor, published = _make_executor(registry, state_machine=sm)
+
+    sm.set_confirmation("Are you sure?", 10.0)
+    executor.cancel_confirmation()
+
+    assert sm.get_confirmation() is None
+    assert any(isinstance(e, ConfirmClearedEvent) for e in published)
+
+
+def test_ask_confirmation_drains_stale_answers() -> None:
+    """A button answer from an earlier confirmation cannot answer a new one."""
+    registry = _make_registry()
+    answer_queue = queue.Queue()
+    answer_queue.put("yes")
+    sm = StateMachine()
+    executor, _ = _make_executor(
+        registry, answer_queue=answer_queue, state_machine=sm
+    )
+
+    steps = [{"tool": "type_text", "arguments": {"text": "hi"}}]
+    assert executor.authorize(steps) == executor.AWAITING
+    assert answer_queue.empty()
+
+    executor.cancel_confirmation()
+
+
+def test_execute_step_sanitizes_exception() -> None:
+    """A tool exception speaks a short line; the detail stays in the log."""
+    registry = _make_registry()
+
+    def _boom(args):
+        raise ValueError("super secret internal detail")
+
+    registry.register(
+        Tool(
+            name="set_volume",
+            schema={"properties": {"percentage": {"type": "int"}}},
+            description="Set volume",
+            handler=_boom,
+        )
+    )
+    executor, _ = _make_executor(registry)
+
+    results = executor.execute_steps(
+        [{"tool": "set_volume", "arguments": {"percentage": 50}}]
+    )
+
+    assert results == ["Error: set volume failed. Check the log for details."]
+    assert "secret" not in results[0]
